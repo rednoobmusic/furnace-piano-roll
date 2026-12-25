@@ -21,6 +21,7 @@
 #include "guiConst.h"
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "IconsFontAwesome4.h"
 #include <fmt/printf.h>
 #include <string.h>
 #include <math.h>
@@ -85,10 +86,7 @@ static ImU32 prColorBrighter(ImVec4 c,float f) {
 }
 
 static int prInferDuration(const DivPattern* pat,int row,int patLen) {
-  for (int r=row+1;r<patLen;r++) {
-    if (pat->newData[r][DIV_PAT_NOTE]!=-1) return r-row;
-  }
-  return patLen-row;
+  return prNoteEnd(pat->newData,row,patLen)-row;
 }
 
 static ImU32 prChanColor(int chan, int alpha) {
@@ -103,10 +101,6 @@ static ImVec4 prInsColor4(int ins) {
   float r2,g2,b2;
   ImGui::ColorConvertHSVtoRGB(h,0.55f,0.88f,r2,g2,b2);
   return ImVec4(r2,g2,b2,1.0f);
-}
-
-static bool prIsSpecial(short v) {
-  return v==DIV_NOTE_OFF||v==DIV_NOTE_REL||v==DIV_MACRO_REL;
 }
 
 static const int PR_SCALE_NOTES[10]={7,7,7,7,7,5,5,7,7,6};
@@ -149,13 +143,6 @@ int FurnaceGUI::prSnapScale(int note) {
     }
   }
   return best;
-}
-
-static float prFxCurve(float t, float tension) {
-  if (fabsf(tension)<0.01f) return t;
-  float base=powf(10.0f,fabsf(tension));
-  if (tension>0) return (powf(base,t)-1.0f)/(base-1.0f);
-  return 1.0f-(powf(base,1.0f-t)-1.0f)/(base-1.0f);
 }
 
 void FurnaceGUI::prSimPitch(int ch, std::vector<PrPitchPoint>& out) {
@@ -516,6 +503,271 @@ void FurnaceGUI::prSimPitch(int ch, std::vector<PrPitchPoint>& out) {
   }
 }
 
+// piano roll edits happen in the order on screen, which is not where the pattern
+// editor's selection is (the default undo region)
+void FurnaceGUI::prUndoBegin() {
+  prUndoOrd=prEditOrd;
+  prepareUndo(GUI_UNDO_PATTERN_EDIT,UndoRegion(prUndoOrd,0,0,prUndoOrd,e->getTotalChannelCount()-1,e->curSubSong->patLen-1));
+}
+
+void FurnaceGUI::prUndoEnd() {
+  if (prUndoOrd<0) return;
+  makeUndo(GUI_UNDO_PATTERN_EDIT,UndoRegion(prUndoOrd,0,0,prUndoOrd,e->getTotalChannelCount()-1,e->curSubSong->patLen-1));
+  prUndoOrd=-1;
+}
+
+DivPattern* FurnaceGUI::prPat(int ch) {
+  return e->curPat[ch].getPattern(e->curSubSong->orders.ord[ch][prEditOrd],true);
+}
+
+int FurnaceGUI::prLastChan() {
+  return prPolyEnabled?prChanEnd:prChan;
+}
+
+// grid step in rows
+int FurnaceGUI::prSnapRows() {
+  if (ImGui::GetIO().KeyAlt) return 1;
+  int s=prSnap;
+  if (prSnap==PR_SNAP_BEAT) s=e->curSubSong->hilightA;
+  if (prSnap==PR_SNAP_BAR) s=e->curSubSong->hilightB;
+  return ImClamp(s,1,ImMax(e->curSubSong->patLen,1));
+}
+
+// start row of the note drawn at this spot, or -1
+int FurnaceGUI::prFindNote(int row, int note, int& chan) {
+  for (int ch=prChan;ch<=prLastChan();ch++) {
+    DivPattern* p=prPat(ch);
+    int r=prNoteAt(p->newData,row);
+    if (r>=0&&p->newData[r][DIV_PAT_NOTE]==note) { chan=ch; return r; }
+  }
+  return -1;
+}
+
+// channel for a new note: the first of a poly group that is silent there
+int FurnaceGUI::prFreeChan(int row, int len) {
+  for (int ch=prChan;ch<=prLastChan();ch++) {
+    DivPattern* p=prPat(ch);
+    if (prNoteAt(p->newData,row)>=0) continue;
+    bool used=false;
+    for (int r=row;r<row+len&&r<e->curSubSong->patLen;r++) if (prIsNote(p->newData[r][DIV_PAT_NOTE])) used=true;
+    if (!used) return ch;
+  }
+  return prChan;
+}
+
+// selected notes, or every note if all is set and nothing is selected
+std::vector<PrNote> FurnaceGUI::prSelNotes(bool all) {
+  std::vector<PrNote> ret;
+  int patLen=e->curSubSong->patLen;
+  for (int ch=prChan;ch<=prLastChan();ch++) {
+    DivPattern* p=prPat(ch);
+    for (int r=0;r<patLen;r++) {
+      if (!prIsNote(p->newData[r][DIV_PAT_NOTE])) continue;
+      if (prSel.count({ch,r})||(all&&prSel.empty())) ret.push_back(prLiftNote(p->newData,patLen,r,ch));
+    }
+  }
+  return ret;
+}
+
+// add the notes touching this area to the selection
+void FurnaceGUI::prSelectArea(int r0, int r1, int n0, int n1) {
+  prFxSelR0=prFxSelR1=-1;
+  int patLen=e->curSubSong->patLen;
+  for (int ch=prChan;ch<=prLastChan();ch++) {
+    DivPattern* p=prPat(ch);
+    for (int r=0;r<=r1&&r<patLen;r++) {
+      short nv=p->newData[r][DIV_PAT_NOTE];
+      if (prIsNote(nv)&&nv>=n0&&nv<=n1&&prNoteEnd(p->newData,r,patLen)>r0) prSel.insert({ch,r});
+    }
+  }
+}
+
+void FurnaceGUI::prSelectNotes(const std::vector<PrNote>& notes, int dr) {
+  prSel.clear();
+  for (const PrNote& n:notes) prSel.insert({n.chan,n.row+dr});
+}
+
+// rows as they were when the drag began. each step of a drag starts over from them
+void FurnaceGUI::prSaveRows() {
+  prSaved.clear();
+  for (int ch=prChan;ch<=prLastChan();ch++) {
+    DivPattern* p=prPat(ch);
+    std::vector<std::array<short,DIV_MAX_COLS>> rows(e->curSubSong->patLen);
+    for (size_t r=0;r<rows.size();r++) for (int i=0;i<DIV_MAX_COLS;i++) rows[r][i]=p->newData[r][i];
+    prSaved.push_back(rows);
+  }
+}
+
+void FurnaceGUI::prRestoreRows() {
+  for (size_t c=0;c<prSaved.size();c++) {
+    DivPattern* p=prPat(prChan+(int)c);
+    for (size_t r=0;r<prSaved[c].size();r++) for (int i=0;i<DIV_MAX_COLS;i++) p->newData[r][i]=prSaved[c][r][i];
+  }
+}
+
+// sound a note until prPreviewOff
+void FurnaceGUI::prPreviewOn(int ch, int row, int note) {
+  if (ch==prPreviewChan&&note==prPreviewNote) return;
+  prPreviewOff();
+  int ins=-1;
+  if (row>=0) {
+    DivPattern* p=prPat(ch);
+    for (int r=row;r>=0&&ins<0;r--) ins=p->newData[r][DIV_PAT_INS];
+  }
+  if (ins<0) ins=ImMax((curIns>=0)?curIns:prevIns,0);
+  e->noteOn(ch,ins,note);
+  prPreviewChan=ch;
+  prPreviewNote=note;
+}
+
+void FurnaceGUI::prPreviewOff() {
+  if (prPreviewChan>=0) e->noteOff(prPreviewChan);
+  prPreviewChan=prPreviewNote=-1;
+}
+
+void FurnaceGUI::prEraseNotes(const std::vector<PrNote>& notes) {
+  for (int i=(int)notes.size()-1;i>=0;i--)
+    prRemoveNote(prPat(notes[i].chan)->newData,e->curSubSong->patLen,notes[i]);
+  MARK_MODIFIED;
+}
+
+// keep a group inside the pattern as a whole
+void FurnaceGUI::prClampMove(const std::vector<PrNote>& notes, int& dr, int& dn) {
+  for (const PrNote& n:notes) {
+    dr=ImClamp(dr,-n.row,e->curSubSong->patLen-1-n.row);
+    dn=ImClamp(dn,-(int)n.note(),179-(int)n.note());
+  }
+}
+
+void FurnaceGUI::prMoveNotes(const std::vector<PrNote>& notes, int dr, int dn, bool copy, bool scale) {
+  int patLen=e->curSubSong->patLen;
+  if (!copy) prEraseNotes(notes);
+  for (const PrNote& n:notes) {
+    int note=n.note()+dn;
+    prPutNote(prPat(n.chan)->newData,patLen,n,n.row+dr,scale?prSnapScale(note):note);
+  }
+  for (const PrNote& n:notes) prPutEnd(prPat(n.chan)->newData,patLen,n,n.row+dr);
+  MARK_MODIFIED;
+}
+
+void FurnaceGUI::prCopySel() {
+  std::vector<PrNote> notes=prSelNotes();
+  if (notes.empty()) return;
+  prClipboard=notes;
+  prClipIsFx=false;
+  prClipChan=prChan;
+  int r0=notes[0].row;
+  for (PrNote& n:notes) r0=ImMin(r0,n.row);
+  for (PrNote& n:prClipboard) { n.row-=r0; n.end-=r0; }
+}
+
+void FurnaceGUI::prPaste(int row) {
+  std::vector<PrNote> put;
+  for (PrNote n:prClipboard) {
+    n.chan+=prChan-prClipChan;
+    if (n.chan<=prLastChan()&&n.row+row<e->curSubSong->patLen) put.push_back(n);
+  }
+  if (put.empty()) return;
+  prUndoBegin();
+  prMoveNotes(put,row,0,true,false);
+  prUndoEnd();
+  prSelectNotes(put,row);
+}
+
+void FurnaceGUI::prShift(int dr, int dn) {
+  std::vector<PrNote> notes=prSelNotes(true);
+  int wantR=dr, wantN=dn;
+  prClampMove(notes,dr,dn);
+  if (notes.empty()||dr!=wantR||dn!=wantN) return;
+  prUndoBegin();
+  prMoveNotes(notes,dr,dn,false,false);
+  prUndoEnd();
+  if (!prSel.empty()) prSelectNotes(notes,dr);
+}
+
+void FurnaceGUI::prDeleteSel() {
+  std::vector<PrNote> notes=prSelNotes();
+  if (notes.empty()) return;
+  prUndoBegin();
+  prEraseNotes(notes);
+  prUndoEnd();
+  prSel.clear();
+}
+
+// copy of the selection right after itself, in whole beats
+void FurnaceGUI::prDuplicate() {
+  std::vector<PrNote> notes=prSelNotes();
+  if (notes.empty()) return;
+  int r0=notes[0].row, r1=0;
+  for (PrNote& n:notes) { r0=ImMin(r0,n.row); r1=ImMax(r1,n.end); }
+  int beat=ImMax((int)e->curSubSong->hilightA,1);
+  int span=r1-r0;
+  if (span>beat) span=(span+beat-1)/beat*beat;
+  prCopySel();
+  prPaste(r0+span);
+}
+
+void FurnaceGUI::prQuantize() {
+  std::vector<PrNote> notes=prSelNotes(true);
+  int s=prSnapRows(), patLen=e->curSubSong->patLen;
+  if (s<2) s=ImMax((int)e->curSubSong->hilightA,1);
+  prUndoBegin();
+  prEraseNotes(notes);
+  std::set<std::pair<int,int>> put;
+  std::vector<int> to;
+  for (PrNote& n:notes) {
+    int r=(n.row+s/2)/s*s;
+    if (r>=patLen||put.count({n.chan,r})) r=n.row; // two notes would land on one row
+    put.insert({n.chan,r});
+    to.push_back(r);
+    prPutNote(prPat(n.chan)->newData,patLen,n,r,n.note());
+  }
+  for (size_t i=0;i<notes.size();i++) prPutEnd(prPat(notes[i].chan)->newData,patLen,notes[i],to[i]);
+  prUndoEnd();
+  if (!prSel.empty()) prSel=put;
+}
+
+// stretch every note to the next one
+void FurnaceGUI::prLegato() {
+  int patLen=e->curSubSong->patLen;
+  prUndoBegin();
+  for (const PrNote& n:prSelNotes(true)) {
+    PrRow* d=prPat(n.chan)->newData;
+    int next=n.end;
+    while (next<patLen&&!prIsNote(d[next][DIV_PAT_NOTE])) next++;
+    if (next<patLen) prSetLength(d,patLen,n.row,next-n.row);
+  }
+  MARK_MODIFIED;
+  prUndoEnd();
+}
+
+void FurnaceGUI::prChop() {
+  int s=prSnapRows();
+  prUndoBegin();
+  for (const PrNote& n:prSelNotes(true)) {
+    for (int r=(n.row/s+1)*s;r<n.end;r+=s) {
+      prSplitNote(prPat(n.chan)->newData,e->curSubSong->patLen,r);
+      if (!prSel.empty()) prSel.insert({n.chan,r});
+    }
+  }
+  MARK_MODIFIED;
+  prUndoEnd();
+}
+
+// join touching notes of the same pitch
+void FurnaceGUI::prGlue() {
+  std::vector<PrNote> notes=prSelNotes(true);
+  prUndoBegin();
+  for (size_t i=1;i<notes.size();i++) {
+    if (notes[i].chan!=notes[i-1].chan||notes[i].note()!=notes[i-1].note()||notes[i-1].end!=notes[i].row) continue;
+    PrRow* d=prPat(notes[i].chan)->newData;
+    d[notes[i].row][DIV_PAT_NOTE]=d[notes[i].row][DIV_PAT_INS]=-1;
+    prSel.erase({notes[i].chan,notes[i].row});
+  }
+  MARK_MODIFIED;
+  prUndoEnd();
+}
+
 void FurnaceGUI::drawPianoRollChannelPopup(int totalChans) {
   if (ImGui::BeginPopup("##prChPop")) {
     static const char* chTypeName[6]={"FM","Pulse","Noise","Wave","PCM","OP"};
@@ -574,7 +826,7 @@ void FurnaceGUI::drawPianoRollChannelPopup(int totalChans) {
       }
       if (clicked) {
         prChan=ch; prChanEnd=ch; prPolyEnabled=false;
-        prSelRow0=prSelRow1=-1;
+        prSel.clear();
         ImGui::CloseCurrentPopup();
       }
       inRow++;
@@ -635,7 +887,7 @@ void FurnaceGUI::drawPianoRollPolyPopup(int totalChans) {
         if (ImGui::IsItemHovered()) ImGui::SetTooltip(isActive?"Poly active on this group\nClick to deactivate":"Click to activate this group for polyphony");
         if (activate) {
           if (isActive) { prPolyEnabled=false; }
-          else { prChan=g.from; prChanEnd=g.to; prPolyEnabled=true; prSelRow0=prSelRow1=-1; }
+          else { prChan=g.from; prChanEnd=g.to; prPolyEnabled=true; prSel.clear(); }
         }
 
         ImGui::SameLine(0,4.0f*(float)dpiScale);
@@ -731,7 +983,7 @@ void FurnaceGUI::drawPianoRollPolyPopup(int totalChans) {
       PrPolyGroup ng={prNewGrpFrom,prNewGrpTo};
       prPolyGroups.push_back(ng);
       prChan=ng.from; prChanEnd=ng.to; prPolyEnabled=true;
-      prSelRow0=prSelRow1=-1;
+      prSel.clear();
       prPolyCommit(&e->song);
     }
     if (ImGui::IsItemHovered()&&canAdd)
@@ -745,507 +997,699 @@ void FurnaceGUI::drawPianoRollPolyPopup(int totalChans) {
   }
 }
 
-void FurnaceGUI::drawPianoRollContextMenu(DivPattern* pat, int patLen, int volMax) {
-  const int NOTES=180;
-  int selR0=ImMin(prSelRow0,prSelRow1), selR1=ImMax(prSelRow0,prSelRow1);
-  int selN0=ImMin(prSelN0,prSelN1), selN1=ImMax(prSelN0,prSelN1);
-  bool hasSel=(prSelRow0>=0&&prSelRow1>=0&&prSelN0>=0&&prSelN1>=0);
-    if (ImGui::BeginPopup("##prCtx")) {
-      int mr=(prCtxRow>=0)?prCtxRow:0;
-      int mn=(prCtxNote>=0)?prCtxNote:60;
-      bool onNote=(pat->newData[mr][DIV_PAT_NOTE]>=0&&!prIsSpecial(pat->newData[mr][DIV_PAT_NOTE]));
-      ImGui::TextDisabled("Row %d  |  %s",mr,noteNames[mn]);
-      ImGui::Separator();
-      ImGui::BeginDisabled(!edit); // edit mode off: no writes from the menu
-      if (ImGui::MenuItem("Note On")) {
-        prepareUndo(GUI_UNDO_PATTERN_EDIT);
-        int pn=prSnapScale(mn);
-        pat->newData[mr][DIV_PAT_NOTE]=(short)pn;
-        int insToUse2=(curIns>=0)?curIns:(prevIns>=0?prevIns:-1);
-        if (pat->newData[mr][DIV_PAT_INS]==-1&&insToUse2>=0) pat->newData[mr][DIV_PAT_INS]=(short)insToUse2;
-        if (pat->newData[mr][DIV_PAT_VOL]==-1) pat->newData[mr][DIV_PAT_VOL]=(short)volMax;
-        {
-          int noteEnd=mr+prPaintLen;
-          for (int rr=mr+1;rr<noteEnd&&rr<patLen;rr++)
-            if (pat->newData[rr][DIV_PAT_NOTE]==DIV_NOTE_OFF) pat->newData[rr][DIV_PAT_NOTE]=-1;
-          if (noteEnd<patLen&&(pat->newData[noteEnd][DIV_PAT_NOTE]==-1||pat->newData[noteEnd][DIV_PAT_NOTE]==DIV_NOTE_OFF))
-            pat->newData[noteEnd][DIV_PAT_NOTE]=DIV_NOTE_OFF;
-        }
-        prLastNote=pn;
-        makeUndo(GUI_UNDO_PATTERN_EDIT); MARK_MODIFIED;
+void FurnaceGUI::drawPianoRollMenu() {
+  if (!ImGui::BeginPopup("##prMenu")) return;
+  if (ImGui::IsKeyPressed(ImGuiKey_Escape,false)) ImGui::CloseCurrentPopup();
+  bool sel=!prSel.empty();
+  if (ImGui::BeginMenu(_("Edit"))) {
+    if (ImGui::MenuItem(_("Undo"),"Ctrl+Z")) doUndo();
+    if (ImGui::MenuItem(_("Redo"),"Ctrl+Y")) doRedo();
+    ImGui::Separator();
+    if (ImGui::MenuItem(_("Cut"),"Ctrl+X",false,sel)) { prCopySel(); prDeleteSel(); }
+    if (ImGui::MenuItem(_("Copy"),"Ctrl+C",false,sel)) prCopySel();
+    if (ImGui::MenuItem(_("Paste"),"Ctrl+V",false,!prClipboard.empty())) prPaste(ImClamp(cursor.y,0,e->curSubSong->patLen-1));
+    if (ImGui::MenuItem(_("Duplicate"),"Ctrl+B",false,sel)) prDuplicate();
+    if (ImGui::MenuItem(_("Delete"),"Delete",false,sel)) prDeleteSel();
+    ImGui::EndMenu();
+  }
+  if (ImGui::BeginMenu(_("Tools"))) {
+    if (ImGui::MenuItem(_("Quantize"),"Ctrl+Q")) prQuantize();
+    if (ImGui::MenuItem(_("Legato"),"Ctrl+L")) prLegato();
+    if (ImGui::MenuItem(_("Chop"),"Ctrl+U")) prChop();
+    if (ImGui::MenuItem(_("Glue"),"Ctrl+G")) prGlue();
+    ImGui::Separator();
+    if (ImGui::MenuItem(_("Semitone up"),"Shift+Up")) prShift(0,1);
+    if (ImGui::MenuItem(_("Semitone down"),"Shift+Down")) prShift(0,-1);
+    if (ImGui::MenuItem(_("Octave up"),"Ctrl+Up")) prShift(0,12);
+    if (ImGui::MenuItem(_("Octave down"),"Ctrl+Down")) prShift(0,-12);
+    ImGui::Separator();
+    if (ImGui::BeginMenu(_("Insert at cursor"))) {
+      static const short what[3]={DIV_NOTE_OFF,DIV_NOTE_REL,DIV_MACRO_REL};
+      const char* name[3]={_("Note off"),_("Note release"),_("Macro release")};
+      for (int i=0;i<3;i++) {
+        if (!ImGui::MenuItem(name[i])) continue;
+        prUndoBegin();
+        prPat(prChan)->newData[ImClamp(cursor.y,0,e->curSubSong->patLen-1)][DIV_PAT_NOTE]=what[i];
+        prUndoEnd(); MARK_MODIFIED;
       }
-      if (ImGui::MenuItem("Note Off")) {
-        prepareUndo(GUI_UNDO_PATTERN_EDIT);
-        pat->newData[mr][DIV_PAT_NOTE]=DIV_NOTE_OFF;
-        makeUndo(GUI_UNDO_PATTERN_EDIT); MARK_MODIFIED;
-      }
-      if (ImGui::MenuItem("Note Release")) {
-        prepareUndo(GUI_UNDO_PATTERN_EDIT);
-        pat->newData[mr][DIV_PAT_NOTE]=DIV_NOTE_REL;
-        makeUndo(GUI_UNDO_PATTERN_EDIT); MARK_MODIFIED;
-      }
-      if (ImGui::MenuItem("Macro Release")) {
-        prepareUndo(GUI_UNDO_PATTERN_EDIT);
-        pat->newData[mr][DIV_PAT_NOTE]=DIV_MACRO_REL;
-        makeUndo(GUI_UNDO_PATTERN_EDIT); MARK_MODIFIED;
-      }
-      ImGui::Separator();
-      if (ImGui::MenuItem("Set Instrument",NULL,false,onNote||(hasSel&&selR0>=0))) {
-        prepareUndo(GUI_UNDO_PATTERN_EDIT);
-        int insToSet=(curIns>=0)?curIns:0;
-        if (hasSel) {
-          for (int r=selR0;r<=selR1;r++) {
-            short nv=pat->newData[r][DIV_PAT_NOTE];
-            if (nv>=0&&nv<NOTES&&!prIsSpecial(nv)) pat->newData[r][DIV_PAT_INS]=(short)insToSet;
-          }
-        } else if (onNote) {
-          pat->newData[mr][DIV_PAT_INS]=(short)insToSet;
-        }
-        makeUndo(GUI_UNDO_PATTERN_EDIT); MARK_MODIFIED;
-      }
-      ImGui::Separator();
-      if (hasSel&&ImGui::BeginMenu("Transpose")) {
-        if (ImGui::MenuItem("+1 semitone")) {
-          prepareUndo(GUI_UNDO_PATTERN_EDIT);
-          for (int r=selR0;r<=selR1;r++) {
-            short nv=pat->newData[r][DIV_PAT_NOTE];
-            if (nv>=selN0&&nv<=selN1&&!prIsSpecial(nv)&&nv+1<NOTES)
-              pat->newData[r][DIV_PAT_NOTE]=nv+1;
-          }
-          prSelN0=ImClamp(prSelN0+1,0,NOTES-1); prSelN1=ImClamp(prSelN1+1,0,NOTES-1);
-          makeUndo(GUI_UNDO_PATTERN_EDIT); MARK_MODIFIED;
-        }
-        if (ImGui::MenuItem("-1 semitone")) {
-          prepareUndo(GUI_UNDO_PATTERN_EDIT);
-          for (int r=selR0;r<=selR1;r++) {
-            short nv=pat->newData[r][DIV_PAT_NOTE];
-            if (nv>=selN0&&nv<=selN1&&!prIsSpecial(nv)&&nv-1>=0)
-              pat->newData[r][DIV_PAT_NOTE]=nv-1;
-          }
-          prSelN0=ImClamp(prSelN0-1,0,NOTES-1); prSelN1=ImClamp(prSelN1-1,0,NOTES-1);
-          makeUndo(GUI_UNDO_PATTERN_EDIT); MARK_MODIFIED;
-        }
-        if (ImGui::MenuItem("+1 octave")) {
-          prepareUndo(GUI_UNDO_PATTERN_EDIT);
-          for (int r=selR0;r<=selR1;r++) {
-            short nv=pat->newData[r][DIV_PAT_NOTE];
-            if (nv>=selN0&&nv<=selN1&&!prIsSpecial(nv)&&nv+12<NOTES)
-              pat->newData[r][DIV_PAT_NOTE]=nv+12;
-          }
-          prSelN0=ImClamp(prSelN0+12,0,NOTES-1); prSelN1=ImClamp(prSelN1+12,0,NOTES-1);
-          makeUndo(GUI_UNDO_PATTERN_EDIT); MARK_MODIFIED;
-        }
-        if (ImGui::MenuItem("-1 octave")) {
-          prepareUndo(GUI_UNDO_PATTERN_EDIT);
-          for (int r=selR0;r<=selR1;r++) {
-            short nv=pat->newData[r][DIV_PAT_NOTE];
-            if (nv>=selN0&&nv<=selN1&&!prIsSpecial(nv)&&nv-12>=0)
-              pat->newData[r][DIV_PAT_NOTE]=nv-12;
-          }
-          prSelN0=ImClamp(prSelN0-12,0,NOTES-1); prSelN1=ImClamp(prSelN1-12,0,NOTES-1);
-          makeUndo(GUI_UNDO_PATTERN_EDIT); MARK_MODIFIED;
-        }
-        ImGui::EndMenu();
-      }
-      ImGui::Separator();
-      if (hasSel&&ImGui::MenuItem("Copy Selection")) {
-        prClipboard.clear(); prClipIsFx=false;
-        prClipRows=selR1-selR0+1;
-        for (int r=selR0;r<=selR1;r++) {
-          short nv=pat->newData[r][DIV_PAT_NOTE];
-          if (nv>=0&&nv<NOTES&&nv>=selN0&&nv<=selN1&&!prIsSpecial(nv)) {
-            PrClipEntry ce;
-            ce.rowOff=r-selR0; ce.note=nv;
-            ce.ins=pat->newData[r][DIV_PAT_INS];
-            ce.vol=pat->newData[r][DIV_PAT_VOL];
-            prClipboard.push_back(ce);
-          }
-        }
-      }
-      if (hasSel&&ImGui::MenuItem("Cut Selection")) {
-        prClipboard.clear(); prClipIsFx=false;
-        prClipRows=selR1-selR0+1;
-        prepareUndo(GUI_UNDO_PATTERN_EDIT);
-        for (int r=selR0;r<=selR1;r++) {
-          short nv=pat->newData[r][DIV_PAT_NOTE];
-          if (nv>=0&&nv<NOTES&&nv>=selN0&&nv<=selN1&&!prIsSpecial(nv)) {
-            PrClipEntry ce;
-            ce.rowOff=r-selR0; ce.note=nv;
-            ce.ins=pat->newData[r][DIV_PAT_INS];
-            ce.vol=pat->newData[r][DIV_PAT_VOL];
-            prClipboard.push_back(ce);
-            pat->newData[r][DIV_PAT_NOTE]=-1;
-          }
-        }
-        makeUndo(GUI_UNDO_PATTERN_EDIT); MARK_MODIFIED;
-        prSelRow0=prSelRow1=prSelN0=prSelN1=-1;
-      }
-      if (!prClipboard.empty()&&ImGui::MenuItem("Paste")) {
-        prepareUndo(GUI_UNDO_PATTERN_EDIT);
-        int baseRow=cursor.y;
-        for (int r=baseRow;r<ImMin(baseRow+prClipRows,patLen);r++) {
-          short nv=pat->newData[r][DIV_PAT_NOTE];
-          if (nv>=0&&nv<NOTES&&!prIsSpecial(nv)) pat->newData[r][DIV_PAT_NOTE]=-1;
-        }
-        for (PrClipEntry& ce:prClipboard) {
-          int r=baseRow+ce.rowOff;
-          if (r>=0&&r<patLen) {
-            pat->newData[r][DIV_PAT_NOTE]=ce.note;
-            if (ce.ins>=0) pat->newData[r][DIV_PAT_INS]=ce.ins;
-            if (ce.vol>=0) pat->newData[r][DIV_PAT_VOL]=ce.vol;
-          }
-        }
-        makeUndo(GUI_UNDO_PATTERN_EDIT); MARK_MODIFIED;
-      }
-      if (hasSel&&ImGui::MenuItem("Duplicate Ahead")) {
-        prepareUndo(GUI_UNDO_PATTERN_EDIT);
-        int span=selR1-selR0+1;
-        int base=selR1+1;
-        for (int r=selR0;r<=selR1;r++) {
-          int dr=base+(r-selR0);
-          if (dr>=patLen) break;
-          short nv=pat->newData[r][DIV_PAT_NOTE];
-          if (nv>=selN0&&nv<=selN1&&nv>=0&&nv<NOTES&&!prIsSpecial(nv)) {
-            pat->newData[dr][DIV_PAT_NOTE]=nv;
-            pat->newData[dr][DIV_PAT_INS]=pat->newData[r][DIV_PAT_INS];
-            pat->newData[dr][DIV_PAT_VOL]=pat->newData[r][DIV_PAT_VOL];
-          }
-        }
-        prSelRow0=base; prSelRow1=ImMin(base+span-1,patLen-1);
-        makeUndo(GUI_UNDO_PATTERN_EDIT); MARK_MODIFIED;
-      }
-      ImGui::EndDisabled();
-      if (ImGui::MenuItem("Select All")) {
-        prSelRow0=0; prSelRow1=patLen-1; prSelN0=0; prSelN1=NOTES-1;
-      }
-      ImGui::Separator();
-      ImGui::BeginDisabled(!edit);
-      if (ImGui::MenuItem("Erase Note")) {
-        prepareUndo(GUI_UNDO_PATTERN_EDIT);
-        int noteStart=mr;
-        short sv=pat->newData[mr][DIV_PAT_NOTE];
-        if (sv==-1||sv==DIV_NOTE_OFF) {
-          for (int rr=mr-1;rr>=0;rr--) {
-            short bv=pat->newData[rr][DIV_PAT_NOTE];
-            if (bv==-1||bv==DIV_NOTE_OFF) continue;
-            if (!prIsSpecial(bv)) { noteStart=rr; break; }
-            break;
-          }
-        }
-        for (int col=0;col<DIV_MAX_COLS;col++) pat->newData[noteStart][col]=-1;
-        for (int rr=noteStart+1;rr<patLen;rr++) {
-          short nv2=pat->newData[rr][DIV_PAT_NOTE];
-          if (nv2==DIV_NOTE_OFF) { pat->newData[rr][DIV_PAT_NOTE]=-1; break; }
-          if (nv2!=-1) break;
-        }
-        makeUndo(GUI_UNDO_PATTERN_EDIT); MARK_MODIFIED;
-      }
-      if (hasSel&&ImGui::MenuItem("Erase Selection")) {
-        prepareUndo(GUI_UNDO_PATTERN_EDIT);
-        for (int r=selR0;r<=selR1;r++) {
-          short nv=pat->newData[r][DIV_PAT_NOTE];
-          if (nv>=selN0&&nv<=selN1&&nv>=0&&nv<NOTES&&!prIsSpecial(nv))
-            pat->newData[r][DIV_PAT_NOTE]=-1;
-        }
-        makeUndo(GUI_UNDO_PATTERN_EDIT); MARK_MODIFIED;
-        prSelRow0=prSelRow1=prSelN0=prSelN1=-1;
-      }
-      if (hasSel&&ImGui::MenuItem("Erase Row Data")) {
-        prepareUndo(GUI_UNDO_PATTERN_EDIT);
-        for (int r=selR0;r<=selR1;r++) {
-          short nv=pat->newData[r][DIV_PAT_NOTE];
-          if (nv>=selN0&&nv<=selN1&&!prIsSpecial(nv))
-            for (int col=0;col<DIV_MAX_COLS;col++) pat->newData[r][col]=-1;
-        }
-        makeUndo(GUI_UNDO_PATTERN_EDIT); MARK_MODIFIED;
-        prSelRow0=prSelRow1=prSelN0=prSelN1=-1;
-      }
-      ImGui::EndDisabled();
-      ImGui::EndPopup();
+      ImGui::EndMenu();
     }
+    ImGui::EndMenu();
+  }
+  if (ImGui::BeginMenu(_("Select"))) {
+    if (ImGui::MenuItem(_("Select all"),"Ctrl+A")) prSelectArea(0,e->curSubSong->patLen-1,0,179);
+    if (ImGui::MenuItem(_("Deselect"),"Ctrl+D",false,sel)) prSel.clear();
+    if (ImGui::MenuItem(_("Invert selection"),"Shift+I")) prInvertSel();
+    ImGui::EndMenu();
+  }
+  if (ImGui::BeginMenu(_("View"))) {
+    ImGui::MenuItem(_("Ghost channels"),NULL,&prShowAllChans);
+    ImGui::MenuItem(_("Follow playback"),NULL,&prFollow);
+    ImGui::MenuItem(_("All effect lanes"),NULL,&prFxStack);
+    ImGui::MenuItem(_("Pitch curve"),NULL,&prShowPitchSlide);
+    ImGui::MenuItem(_("Volume on notes"),NULL,&prShowVolBars);
+    ImGui::MenuItem(_("Color by instrument"),NULL,&prColorByIns);
+    ImGui::MenuItem(_("Note info"),NULL,&prNoteTooltip);
+    ImGui::EndMenu();
+  }
+  if (ImGui::BeginMenu(_("Scale"))) {
+    static const char* scales[]={"Off","Major","Minor","Dorian","Phrygian","Lydian","Major pentatonic","Minor pentatonic","Harmonic minor","Harmonic major","Whole tone"};
+    static const char* roots[]={"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
+    if (ImGui::BeginMenu(_("Root"),prScaleType>0)) {
+      for (int i=0;i<12;i++) if (ImGui::MenuItem(roots[i],NULL,prScaleRoot==i)) prScaleRoot=i;
+      ImGui::EndMenu();
+    }
+    ImGui::Separator();
+    for (int i=0;i<11;i++) if (ImGui::MenuItem(scales[i],NULL,prScaleType==i)) prScaleType=i;
+    ImGui::EndMenu();
+  }
+  ImGui::Separator();
+  if (ImGui::MenuItem(_("Help"),"F1")) prKbdShowConfig=!prKbdShowConfig;
+  ImGui::EndPopup();
 }
 
-void FurnaceGUI::drawPianoRollKeys(DivPattern* pat, int patLen, int volMax) {
-  const int NOTES=180;
-  int selR0=ImMin(prSelRow0,prSelRow1), selR1=ImMax(prSelRow0,prSelRow1);
-  int selN0=ImMin(prSelN0,prSelN1), selN1=ImMax(prSelN0,prSelN1);
-  bool hasSel=(prSelRow0>=0&&prSelRow1>=0&&prSelN0>=0&&prSelN1>=0);
-    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows)) {
-      if (ImGui::IsKeyPressed(ImGuiKey_A,false)&&ImGui::GetIO().KeyCtrl)
-        { prSelRow0=0; prSelRow1=patLen-1; prSelN0=0; prSelN1=NOTES-1; }
+void FurnaceGUI::prInvertSel() {
+  std::set<std::pair<int,int>> old=prSel;
+  prSelectArea(0,e->curSubSong->patLen-1,0,179);
+  for (const std::pair<int,int>& i:old) prSel.erase(i);
+}
 
-      if (ImGui::IsKeyPressed(ImGuiKey_C,false)&&ImGui::GetIO().KeyCtrl&&hasSel) {
-        prClipboard.clear(); prClipIsFx=false;
-        prClipRows=selR1-selR0+1;
-        for (int r=selR0;r<=selR1;r++) {
-          short nv=pat->newData[r][DIV_PAT_NOTE];
-          if (nv>=0&&nv<NOTES&&nv>=selN0&&nv<=selN1&&!prIsSpecial(nv)) {
-            PrClipEntry ce;
-            ce.rowOff=r-selR0; ce.note=nv;
-            ce.ins=pat->newData[r][DIV_PAT_INS];
-            ce.vol=pat->newData[r][DIV_PAT_VOL];
-            prClipboard.push_back(ce);
-          }
-        }
+// double-click on a note
+void FurnaceGUI::drawPianoRollProps(int volMax) {
+  if (prOpenProps) {
+    prOpenProps=false;
+    ImGui::OpenPopup("##prProps");
+  }
+  if (!ImGui::BeginPopup("##prProps")) return;
+  int patLen=e->curSubSong->patLen;
+  PrRow* d=prPat(ImClamp(prPropChan,0,e->getTotalChannelCount()-1))->newData;
+  int row=prPropRow;
+  if (row<0||row>=patLen||!prIsNote(d[row][DIV_PAT_NOTE])) {
+    ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+    return;
+  }
+  if (ImGui::IsKeyPressed(ImGuiKey_Escape,false)) ImGui::CloseCurrentPopup();
+  int end=prNoteEnd(d,row,patLen);
+  auto undo=[&]() {
+    if (ImGui::IsItemActivated()) prUndoBegin();
+    if (ImGui::IsItemDeactivated()) prUndoEnd();
+  };
+  ImGui::PushItemWidth(220.0f*dpiScale);
+  int v=d[row][DIV_PAT_NOTE];
+  bool ch=ImGui::SliderInt(_("Note"),&v,0,179,noteNames[v],ImGuiSliderFlags_AlwaysClamp|ImGuiSliderFlags_NoInput);
+  undo();
+  if (ch) { d[row][DIV_PAT_NOTE]=(short)v; MARK_MODIFIED; }
+
+  v=d[row][DIV_PAT_VOL];
+  ch=ImGui::SliderInt(_("Volume"),&v,-1,volMax,(v<0)?_("not set"):"%d",ImGuiSliderFlags_AlwaysClamp);
+  undo();
+  if (ch) { d[row][DIV_PAT_VOL]=(short)v; MARK_MODIFIED; }
+
+  v=end-row;
+  ch=ImGui::SliderInt(_("Length"),&v,1,patLen-row,"%d",ImGuiSliderFlags_AlwaysClamp);
+  undo();
+  if (ch) { end=prSetLength(d,patLen,row,v); prPaintLen=end-row; MARK_MODIFIED; }
+
+  short ins=d[row][DIV_PAT_INS];
+  String insName=_("not set");
+  if (ins>=0) insName=(ins<(int)e->song.ins.size())?fmt::sprintf("%.2X: %s",ins,e->song.ins[ins]->name):fmt::sprintf("%.2X",ins);
+  if (ImGui::BeginCombo(_("Instrument"),insName.c_str())) {
+    for (int i=0;i<(int)e->song.ins.size();i++) {
+      if (ImGui::Selectable(fmt::sprintf("%.2X: %s",i,e->song.ins[i]->name).c_str(),ins==i)) {
+        prUndoBegin();
+        d[row][DIV_PAT_INS]=(short)i;
+        prUndoEnd(); MARK_MODIFIED;
       }
-
-      if (edit&&ImGui::IsKeyPressed(ImGuiKey_X,false)&&ImGui::GetIO().KeyCtrl&&hasSel) {
-        prClipboard.clear(); prClipIsFx=false;
-        prClipRows=selR1-selR0+1;
-        prepareUndo(GUI_UNDO_PATTERN_EDIT);
-        for (int r=selR0;r<=selR1;r++) {
-          short nv=pat->newData[r][DIV_PAT_NOTE];
-          if (nv>=0&&nv<NOTES&&nv>=selN0&&nv<=selN1&&!prIsSpecial(nv)) {
-            PrClipEntry ce;
-            ce.rowOff=r-selR0; ce.note=nv;
-            ce.ins=pat->newData[r][DIV_PAT_INS];
-            ce.vol=pat->newData[r][DIV_PAT_VOL];
-            prClipboard.push_back(ce);
-            pat->newData[r][DIV_PAT_NOTE]=-1;
-          }
-        }
-        makeUndo(GUI_UNDO_PATTERN_EDIT); MARK_MODIFIED;
-        prSelRow0=prSelRow1=prSelN0=prSelN1=-1;
-      }
-
-      if (edit&&!prClipIsFx&&ImGui::IsKeyPressed(ImGuiKey_V,false)&&ImGui::GetIO().KeyCtrl&&!prClipboard.empty()) {
-        prepareUndo(GUI_UNDO_PATTERN_EDIT);
-        int baseRow=cursor.y;
-        for (int r=baseRow;r<ImMin(baseRow+prClipRows,patLen);r++) {
-          short nv=pat->newData[r][DIV_PAT_NOTE];
-          if (nv>=0&&nv<NOTES&&!prIsSpecial(nv)) pat->newData[r][DIV_PAT_NOTE]=-1;
-        }
-        for (PrClipEntry& ce:prClipboard) {
-          int r=baseRow+ce.rowOff;
-          if (r>=0&&r<patLen) {
-            pat->newData[r][DIV_PAT_NOTE]=ce.note;
-            if (ce.ins>=0) pat->newData[r][DIV_PAT_INS]=ce.ins;
-            else if (prevIns>=0) pat->newData[r][DIV_PAT_INS]=(short)prevIns;
-            if (ce.vol>=0) pat->newData[r][DIV_PAT_VOL]=ce.vol;
-            else pat->newData[r][DIV_PAT_VOL]=(short)volMax;
-          }
-        }
-        makeUndo(GUI_UNDO_PATTERN_EDIT); MARK_MODIFIED;
-      }
-
-      // FX-lane clipboard: Ctrl+drag selects rows, Ctrl+C/X copy/cut, Ctrl+V
-      // pastes at the row under the mouse (fallback: selection start, then
-      // cursor). an effect-code (selector) lane copies whole effects (code and
-      // value). a value lane copies just the value. the Vol lane copies volume.
-      {
-        bool fxHasSel=(prFxSelR0>=0&&prFxSelR1>=0);
-        int ffsr0=ImMin(prFxSelR0,prFxSelR1), ffsr1=ImMax(prFxSelR0,prFxSelR1);
-        bool fxVolLane=(prEffectLane==0);
-        bool fxCodeLane=(prEffectLane>0&&(prEffectLane&1)==1);
-        int fxLi=(prEffectLane>0)?(fxCodeLane?(prEffectLane-1)/2:(prEffectLane-2)/2):0;
-        int laneKind=fxVolLane?2:(fxCodeLane?0:1); // 0=effect, 1=value, 2=vol
-        int fxValCol=fxVolLane?DIV_PAT_VOL:DIV_PAT_FXVAL(fxLi);
-        if (fxHasSel&&ImGui::GetIO().KeyCtrl&&(ImGui::IsKeyPressed(ImGuiKey_C,false)||ImGui::IsKeyPressed(ImGuiKey_X,false))) {
-          bool cut=ImGui::IsKeyPressed(ImGuiKey_X,false);
-          prFxClipData.clear(); prFxClipKind=laneKind; prClipIsFx=true;
-          if (cut) prepareUndo(GUI_UNDO_PATTERN_EDIT);
-          for (int r=ffsr0;r<=ffsr1&&r<patLen;r++) {
-            PrFxClipEntry ce; ce.rowOff=r-ffsr0;
-            ce.code=(laneKind==0)?pat->newData[r][DIV_PAT_FX(fxLi)]:-1;
-            ce.val=pat->newData[r][fxValCol];
-            prFxClipData.push_back(ce);
-            if (cut) {
-              pat->newData[r][fxValCol]=-1;
-              if (laneKind==0) pat->newData[r][DIV_PAT_FX(fxLi)]=-1;
-            }
-          }
-          if (cut) { makeUndo(GUI_UNDO_PATTERN_EDIT); MARK_MODIFIED; }
-        }
-        // a volume clip only pastes into the Vol lane, effect or value clips need an FX lane
-        bool pasteOk=(prFxClipKind==2)?fxVolLane:(!fxVolLane);
-        if (prClipIsFx&&pasteOk&&!prFxClipData.empty()&&ImGui::IsKeyPressed(ImGuiKey_V,false)&&ImGui::GetIO().KeyCtrl) {
-          int baseRow=(prFxHoverRow>=0)?prFxHoverRow:(fxHasSel?ffsr0:cursor.y);
-          prepareUndo(GUI_UNDO_PATTERN_EDIT);
-          for (PrFxClipEntry& ce:prFxClipData) {
-            int r=baseRow+ce.rowOff;
-            if (r<0||r>=patLen) continue;
-            if (prFxClipKind==2) {
-              pat->newData[r][DIV_PAT_VOL]=ce.val;
-            } else {
-              pat->newData[r][DIV_PAT_FXVAL(fxLi)]=ce.val;   // value (both kinds)
-              if (prFxClipKind==0) pat->newData[r][DIV_PAT_FX(fxLi)]=ce.code; // + the effect code
-            }
-          }
-          makeUndo(GUI_UNDO_PATTERN_EDIT); MARK_MODIFIED;
-          prFxSelR0=baseRow; prFxSelR1=ImMin(baseRow+(int)prFxClipData.size()-1,patLen-1);
-        }
-      }
-
-      if (!ImGui::GetIO().KeyCtrl&&!ImGui::GetIO().KeyShift) {
-        if (ImGui::IsKeyPressed(ImGuiKey_D,false)) prMode=0;
-        if (ImGui::IsKeyPressed(ImGuiKey_S,false)) prMode=1;
-        if (ImGui::IsKeyPressed(ImGuiKey_P,false)) prMode=2;
-      }
-      if (hasSel) {
-        int tDir=0;
-        if (ImGui::IsKeyPressed(ImGuiKey_UpArrow,false)&&ImGui::GetIO().KeyShift)
-          tDir=ImGui::GetIO().KeyCtrl?12:1;
-        if (ImGui::IsKeyPressed(ImGuiKey_DownArrow,false)&&ImGui::GetIO().KeyShift)
-          tDir=ImGui::GetIO().KeyCtrl?-12:-1;
-        if (tDir!=0&&edit) {
-          int ns0=selN0+tDir, ns1=selN1+tDir;
-          if (ns0>=0&&ns1<NOTES) {
-            prepareUndo(GUI_UNDO_PATTERN_EDIT);
-            for (int r=selR0;r<=selR1;r++) {
-              short nv=pat->newData[r][DIV_PAT_NOTE];
-              if (nv>=selN0&&nv<=selN1&&!prIsSpecial(nv)) {
-                int nn=nv+tDir;
-                if (nn>=0&&nn<NOTES) pat->newData[r][DIV_PAT_NOTE]=(short)nn;
-              }
-            }
-            prSelN0=ns0; prSelN1=ns1;
-            makeUndo(GUI_UNDO_PATTERN_EDIT); MARK_MODIFIED;
-          }
-        }
-        int rDir=0;
-        if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow,true)&&ImGui::GetIO().KeyShift&&!ImGui::GetIO().KeyCtrl)
-          rDir=-1;
-        if (ImGui::IsKeyPressed(ImGuiKey_RightArrow,true)&&ImGui::GetIO().KeyShift&&!ImGui::GetIO().KeyCtrl)
-          rDir=1;
-        if (rDir!=0&&edit) {
-          int nr0=selR0+rDir, nr1=selR1+rDir;
-          if (nr0>=0&&nr1<patLen) {
-            prepareUndo(GUI_UNDO_PATTERN_EDIT);
-            struct ShiftNote { int r; short note, ins, vol; bool hasOff; };
-            std::vector<ShiftNote> toMove;
-            if (rDir<0) {
-              for (int r=selR0;r<=selR1;r++) {
-                short nv=pat->newData[r][DIV_PAT_NOTE];
-                if (nv>=selN0&&nv<=selN1&&nv>=0&&nv<NOTES&&!prIsSpecial(nv)) {
-                  int dur=prInferDuration(pat,r,patLen);
-                  int offRow=r+dur;
-                  bool hasOff=(offRow<patLen&&pat->newData[offRow][DIV_PAT_NOTE]==DIV_NOTE_OFF);
-                  toMove.push_back({r,nv,pat->newData[r][DIV_PAT_INS],pat->newData[r][DIV_PAT_VOL],hasOff});
-                }
-              }
-              for (ShiftNote& sn:toMove) {
-                if (sn.hasOff) {
-                  int oldOff=sn.r+prInferDuration(pat,sn.r,patLen);
-                  if (oldOff<patLen&&pat->newData[oldOff][DIV_PAT_NOTE]==DIV_NOTE_OFF)
-                    pat->newData[oldOff][DIV_PAT_NOTE]=-1;
-                }
-                for (int col=0;col<DIV_MAX_COLS;col++) pat->newData[sn.r][col]=-1;
-              }
-              for (ShiftNote& sn:toMove) {
-                int dr=sn.r+rDir;
-                pat->newData[dr][DIV_PAT_NOTE]=sn.note;
-                pat->newData[dr][DIV_PAT_INS]=sn.ins;
-                pat->newData[dr][DIV_PAT_VOL]=sn.vol;
-                if (sn.hasOff) {
-                  int newOff=dr+prInferDuration(pat,dr,patLen);
-                  if (newOff<patLen&&(pat->newData[newOff][DIV_PAT_NOTE]==-1||pat->newData[newOff][DIV_PAT_NOTE]==DIV_NOTE_OFF))
-                    pat->newData[newOff][DIV_PAT_NOTE]=DIV_NOTE_OFF;
-                }
-              }
-            } else {
-              for (int r=selR1;r>=selR0;r--) {
-                short nv=pat->newData[r][DIV_PAT_NOTE];
-                if (nv>=selN0&&nv<=selN1&&nv>=0&&nv<NOTES&&!prIsSpecial(nv)) {
-                  int dur=prInferDuration(pat,r,patLen);
-                  int offRow=r+dur;
-                  bool hasOff=(offRow<patLen&&pat->newData[offRow][DIV_PAT_NOTE]==DIV_NOTE_OFF);
-                  toMove.push_back({r,nv,pat->newData[r][DIV_PAT_INS],pat->newData[r][DIV_PAT_VOL],hasOff});
-                }
-              }
-              for (ShiftNote& sn:toMove) {
-                if (sn.hasOff) {
-                  int oldOff=sn.r+prInferDuration(pat,sn.r,patLen);
-                  if (oldOff<patLen&&pat->newData[oldOff][DIV_PAT_NOTE]==DIV_NOTE_OFF)
-                    pat->newData[oldOff][DIV_PAT_NOTE]=-1;
-                }
-                for (int col=0;col<DIV_MAX_COLS;col++) pat->newData[sn.r][col]=-1;
-              }
-              for (ShiftNote& sn:toMove) {
-                int dr=sn.r+rDir;
-                pat->newData[dr][DIV_PAT_NOTE]=sn.note;
-                pat->newData[dr][DIV_PAT_INS]=sn.ins;
-                pat->newData[dr][DIV_PAT_VOL]=sn.vol;
-                if (sn.hasOff) {
-                  int newOff=dr+prInferDuration(pat,dr,patLen);
-                  if (newOff<patLen&&(pat->newData[newOff][DIV_PAT_NOTE]==-1||pat->newData[newOff][DIV_PAT_NOTE]==DIV_NOTE_OFF))
-                    pat->newData[newOff][DIV_PAT_NOTE]=DIV_NOTE_OFF;
-                }
-              }
-            }
-            prSelRow0=nr0; prSelRow1=nr1;
-            makeUndo(GUI_UNDO_PATTERN_EDIT); MARK_MODIFIED;
-          }
-        }
-      }
-
-      // Ctrl+Shift+Left/Right: resize the selection, else the default length
-      {
-        int lDir=0;
-        if (ImGui::IsKeyPressed(ImGuiKey_RightArrow,true)&&ImGui::GetIO().KeyShift&&ImGui::GetIO().KeyCtrl) lDir=1;
-        if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow,true)&&ImGui::GetIO().KeyShift&&ImGui::GetIO().KeyCtrl) lDir=-1;
-        if (lDir!=0&&edit) {
-          if (hasSel) {
-            prepareUndo(GUI_UNDO_PATTERN_EDIT);
-            bool any=false;
-            for (int r=selR0;r<=selR1;r++) {
-              short nv=pat->newData[r][DIV_PAT_NOTE];
-              if (!(nv>=selN0&&nv<=selN1&&nv>=0&&nv<NOTES&&!prIsSpecial(nv))) continue;
-              int oldEnd=r+prInferDuration(pat,r,patLen);
-              int newEnd=ImClamp(oldEnd+lDir,r+1,patLen);
-              if (lDir>0) {
-                for (int rr=oldEnd;rr<newEnd&&rr<patLen;rr++) {
-                  short sv=pat->newData[rr][DIV_PAT_NOTE];
-                  if (sv!=-1&&sv!=DIV_NOTE_OFF) { newEnd=rr; break; }
-                }
-              }
-              if (newEnd==oldEnd) { any=true; continue; }
-              if (oldEnd<patLen&&pat->newData[oldEnd][DIV_PAT_NOTE]==DIV_NOTE_OFF)
-                pat->newData[oldEnd][DIV_PAT_NOTE]=-1;
-              for (int rr=ImMin(oldEnd,newEnd);rr<ImMax(oldEnd,newEnd)&&rr<patLen;rr++)
-                if (pat->newData[rr][DIV_PAT_NOTE]==DIV_NOTE_OFF) pat->newData[rr][DIV_PAT_NOTE]=-1;
-              if (newEnd<patLen&&(pat->newData[newEnd][DIV_PAT_NOTE]==-1||pat->newData[newEnd][DIV_PAT_NOTE]==DIV_NOTE_OFF))
-                pat->newData[newEnd][DIV_PAT_NOTE]=DIV_NOTE_OFF;
-              any=true;
-            }
-            if (any) { makeUndo(GUI_UNDO_PATTERN_EDIT); MARK_MODIFIED; }
-          } else {
-            prPaintLen=ImClamp(prPaintLen+lDir,1,patLen);
-          }
-        }
-      }
-
-      if (edit&&ImGui::IsKeyPressed(ImGuiKey_Delete,false)&&hasSel) {
-        prepareUndo(GUI_UNDO_PATTERN_EDIT);
-        for (int r=selR0;r<=selR1;r++) {
-          short nv=pat->newData[r][DIV_PAT_NOTE];
-          if (nv>=selN0&&nv<=selN1&&nv>=0&&nv<NOTES&&!prIsSpecial(nv)) {
-
-            for (int col=0;col<DIV_MAX_COLS;col++) pat->newData[r][col]=-1;
-            for (int rr=r+1;rr<patLen;rr++) {
-              if (pat->newData[rr][DIV_PAT_NOTE]==DIV_NOTE_OFF) { pat->newData[rr][DIV_PAT_NOTE]=-1; break; }
-              if (pat->newData[rr][DIV_PAT_NOTE]!=-1) break;
-            }
-
-            bool prevNoteActive=false;
-            for (int rr=r-1;rr>=0;rr--) {
-              short pn=pat->newData[rr][DIV_PAT_NOTE];
-              if (pn==DIV_NOTE_OFF||pn==DIV_NOTE_REL) break;
-              if (pn>=0&&pn<NOTES&&!prIsSpecial(pn)) { prevNoteActive=true; break; }
-            }
-            if (prevNoteActive) pat->newData[r][DIV_PAT_NOTE]=DIV_NOTE_OFF;
-          }
-        }
-        makeUndo(GUI_UNDO_PATTERN_EDIT); MARK_MODIFIED;
-        prSelRow0=prSelRow1=prSelN0=prSelN1=-1;
-      }
-      if (ImGui::IsKeyPressed(ImGuiKey_Escape,false)) prSelRow0=prSelRow1=prSelN0=prSelN1=-1;
     }
+    ImGui::EndCombo();
+  }
+  if (end<patLen&&prIsSpecial(d[end][DIV_PAT_NOTE])) {
+    static const short what[3]={DIV_NOTE_OFF,DIV_NOTE_REL,DIV_MACRO_REL};
+    const char* name[3]={_("Note off"),_("Note release"),_("Macro release")};
+    int cur=(d[end][DIV_PAT_NOTE]==DIV_NOTE_OFF)?0:(d[end][DIV_PAT_NOTE]==DIV_NOTE_REL)?1:2;
+    if (ImGui::Combo(_("Ends with"),&cur,name,3)) {
+      prUndoBegin();
+      d[end][DIV_PAT_NOTE]=what[cur];
+      prUndoEnd(); MARK_MODIFIED;
+    }
+  }
+  ImGui::PopItemWidth();
+  ImGui::EndPopup();
+}
+
+// keys the piano roll takes over from the global shortcuts while it has focus
+bool FurnaceGUI::prKeyDown(int mapped, bool repeat) {
+  if (!prFocused) return false;
+  int key=mapped&FURK_MASK;
+  unsigned int mod=(unsigned int)mapped&(~FURK_MASK);
+  bool ctrl=(mod==FURKMOD_CTRL), shift=(mod==FURKMOD_SHIFT);
+  auto nudge=[&](int k) {
+    if (!shift&&!ctrl) return false;
+    if (k==SDLK_UP) prShift(0,shift?1:12);
+    else if (k==SDLK_DOWN) prShift(0,shift?-1:-12);
+    else if (shift&&k==SDLK_LEFT) prShift(-prSnapRows(),0);
+    else if (shift&&k==SDLK_RIGHT) prShift(prSnapRows(),0);
+    else return false;
+    return true;
+  };
+  if (prDrag!=PR_NONE||prUndoOrd>=0) return key!=SDLK_LCTRL&&key!=SDLK_LSHIFT;
+  if (nudge(key)) return true;
+  if (repeat) return false;
+  if (ctrl) {
+    bool fx=(prFxSelR0>=0);
+    switch (key) {
+      case SDLK_a: prSelectArea(0,e->curSubSong->patLen-1,0,179); return true;
+      case SDLK_d: prSel.clear(); prFxSelR0=prFxSelR1=-1; return true;
+      case SDLK_c: if (fx) prFxCopy(); else prCopySel(); return true;
+      case SDLK_x: if (fx) { prFxCopy(); prFxDelete(); } else { prCopySel(); prDeleteSel(); } return true;
+      case SDLK_v:
+        if (prClipIsFx) prFxPaste(); else prPaste(ImClamp(cursor.y,0,e->curSubSong->patLen-1));
+        return true;
+      case SDLK_b: prDuplicate(); return true;
+      case SDLK_q: prQuantize(); return true;
+      case SDLK_l: prLegato(); return true;
+      case SDLK_u: prChop(); return true;
+      case SDLK_g: prGlue(); return true;
+    }
+    return false;
+  }
+  if (shift&&key==SDLK_i) { prInvertSel(); return true; }
+  if (mod!=0) return false;
+  switch (key) {
+    case SDLK_p: prTool=PR_TOOL_DRAW; return true;
+    case SDLK_b: prTool=PR_TOOL_PAINT; return true;
+    case SDLK_d: prTool=PR_TOOL_DELETE; return true;
+    case SDLK_c: prTool=PR_TOOL_SLICE; return true;
+    case SDLK_e: prTool=PR_TOOL_SELECT; return true;
+    case SDLK_z: prTool=PR_TOOL_ZOOM; return true;
+    case SDLK_y: prTool=PR_TOOL_PLAY; return true;
+    case SDLK_DELETE: if (prFxSelR0>=0) prFxDelete(); else prDeleteSel(); return true;
+    case SDLK_PAGEUP: prZoom=ImClamp(prZoom*1.25f,0.125f,16.0f); return true;
+    case SDLK_PAGEDOWN: prZoom=ImClamp(prZoom/1.25f,0.125f,16.0f); return true;
+    case SDLK_SPACE: doAction(GUI_ACTION_PLAY_TOGGLE); return true;
+    case SDLK_F1: prKbdShowConfig=!prKbdShowConfig; return true;
+  }
+  return false;
+}
+
+// menu, snap, tools, channel
+void FurnaceGUI::drawPianoRollToolbar(int totalChans) {
+  const float gap=2.0f*dpiScale, group=10.0f*dpiScale;
+  if (ImGui::Button(ICON_FA_CARET_RIGHT "##prMenuB")) ImGui::OpenPopup("##prMenu");
+  if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s",_("Piano roll menu"));
+  drawPianoRollMenu();
+
+  ImGui::SameLine(0,group);
+  static const int snaps[]={PR_SNAP_BAR,PR_SNAP_BEAT,16,12,8,6,4,3,2,1};
+  auto snapName=[](int s) {
+    if (s==PR_SNAP_BAR) return String(_("Bar"));
+    if (s==PR_SNAP_BEAT) return String(_("Beat"));
+    return (s==1)?String(_("1 row")):fmt::sprintf(_("%d rows"),s);
+  };
+  if (ImGui::Button(fmt::sprintf(ICON_FA_MAGNET " %s###prSnap",snapName(prSnap)).c_str())) ImGui::OpenPopup("##prSnapP");
+  if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s",_("Snap to grid\nHold Alt to ignore it"));
+  if (ImGui::BeginPopup("##prSnapP")) {
+    for (int i:snaps) if (ImGui::MenuItem(snapName(i).c_str(),NULL,prSnap==i)) prSnap=i;
+    ImGui::EndPopup();
+  }
+
+  static const char* icons[]={ICON_FA_PENCIL,ICON_FA_PAINT_BRUSH,ICON_FA_BAN,ICON_FA_SCISSORS,ICON_FA_OBJECT_GROUP,ICON_FA_SEARCH,ICON_FA_VOLUME_UP};
+  static const char* tips[]={"Draw (P)","Paint (B)","Delete (D)","Slice (C)","Select (E)","Zoom (Z)","Play from here (Y)"};
+  for (int i=0;i<7;i++) {
+    ImGui::SameLine(0,(i==0)?group:gap);
+    pushToggleColors(prTool==i);
+    ImGui::PushID(i);
+    if (ImGui::Button(icons[i],ImVec2(ImGui::GetFrameHeight()*1.25f,0))) prTool=i;
+    ImGui::PopID();
+    popToggleColors();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s",tips[i]);
+  }
+
+  ImGui::SameLine(0,group);
+  if (ImGui::Button(fmt::sprintf("%s " ICON_FA_CARET_DOWN "###prChBtn",e->getChannelName(prChan)).c_str())) ImGui::OpenPopup("##prChPop");
+  if (ImGui::IsItemHovered()) {
+    int dw=-(int)ImGui::GetIO().MouseWheel;
+    if (dw) { prChan=ImClamp(prChan+dw,0,totalChans-1); prChanEnd=prChan; prPolyEnabled=false; prSel.clear(); }
+    ImGui::SetTooltip("%s",_("Channel\nScroll to change"));
+  }
+  drawPianoRollChannelPopup(totalChans);
+
+  ImGui::SameLine(0,gap);
+  pushToggleColors(prPolyEnabled);
+  String polyLbl=prPolyEnabled?fmt::sprintf(_("Poly %d-%d###prPolyBtn"),prChan+1,prChanEnd+1):String(_("Poly###prPolyBtn"));
+  if (ImGui::Button(polyLbl.c_str())) ImGui::OpenPopup("##prPolyPop");
+  popToggleColors();
+  if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s",_("Edit several channels as one, for chords"));
+  drawPianoRollPolyPopup(totalChans);
+
+  ImGui::SameLine(0,group);
+  pushToggleColors(prShowAllChans);
+  if (ImGui::Button(ICON_FA_CLONE "##prGhost")) prShowAllChans=!prShowAllChans;
+  popToggleColors();
+  if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s",_("Ghost channels"));
+  ImGui::SameLine(0,gap);
+  pushToggleColors(prFollow);
+  if (ImGui::Button(ICON_FA_STEP_FORWARD "##prFollowB")) prFollow=!prFollow;
+  popToggleColors();
+  if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s",_("Follow playback"));
+
+  if (prKbdShowConfig) {
+    if (ImGui::Begin("Piano Roll Help##prKbdWin",&prKbdShowConfig,ImGuiWindowFlags_AlwaysAutoResize|ImGuiWindowFlags_NoDocking)) {
+      if (ImGui::IsWindowFocused()&&!ImGui::IsWindowAppearing()&&(ImGui::IsKeyPressed(ImGuiKey_Escape,false)||ImGui::IsKeyPressed(ImGuiKey_F1,false))) prKbdShowConfig=false;
+      static const char* help[][2]={
+        {"Click empty space","Add a note, drag to move it"},
+        {"Shift+click empty space","Add a note, drag to set its length"},
+        {"Drag a note","Move"},
+        {"Drag its right edge","Change length"},
+        {"Shift+drag a note","Copy"},
+        {"Right-click, right-drag","Delete"},
+        {"Double-click a note","Note properties"},
+        {"Ctrl+drag","Select (add Shift to extend)"},
+        {"Ctrl+click a note","Select it (add Shift to add or remove)"},
+        {"Alt","Ignore snap"},
+        {"",""},
+        {"Wheel, Shift+wheel","Scroll"},
+        {"Ctrl+wheel, Page Up/Down","Zoom"},
+        {"Alt+wheel","Note volume, or key height on empty space"},
+        {"Middle-drag","Pan"},
+        {"Ctrl+right-drag","Zoom to area"},
+        {"Bar above the ruler","Drag to scroll, drag its ends to zoom"},
+        {"Ruler click","Set the play position"},
+        {"Ruler right-drag","Select the notes in that time"},
+        {"",""},
+        {"P B D C E Z Y","Draw, paint, delete, slice, select, zoom, play"},
+        {"Space","Play / stop"},
+        {"Shift+Up/Down, Ctrl+Up/Down","Semitone, octave"},
+        {"Shift+Left/Right","Move by one snap step"},
+        {"Ctrl+A, Ctrl+D, Shift+I","Select all, none, invert"},
+        {"Ctrl+C, X, V, B","Copy, cut, paste at the cursor, duplicate"},
+        {"Ctrl+Q, L, U, G","Quantize, legato, chop, glue"}
+      };
+      if (ImGui::BeginTable("##prHelpT",2)) {
+        for (auto& i:help) {
+          ImGui::TableNextRow();
+          ImGui::TableNextColumn(); ImGui::TextUnformatted(i[0]);
+          ImGui::TableNextColumn(); ImGui::TextUnformatted(i[1]);
+        }
+        ImGui::EndTable();
+      }
+      ImGui::TextDisabled("%s",_("Quantize, legato, chop, glue and nudging act on all notes if none are selected."));
+    }
+    ImGui::End();
+  }
+}
+
+// the whole song in one strip: drag to scroll, drag the ends to zoom
+void FurnaceGUI::drawPianoRollOverview(float pianoW, float width, float height) {
+  int patLen=e->curSubSong->patLen, ordersLen=e->curSubSong->ordersLen;
+  float rows=(float)patLen*ordersLen;
+  float dpi=dpiScale;
+  float w=width-pianoW;
+  ImGui::InvisibleButton("##prOver",ImVec2(width,height));
+  ImVec2 p=ImGui::GetItemRectMin();
+  p.x+=pianoW;
+  ImDrawList* dl=ImGui::GetWindowDrawList();
+  dl->AddRectFilled(p,ImVec2(p.x+w,p.y+height),ImGui::GetColorU32(uiColors[GUI_COLOR_PIANO_ROLL_BG]));
+  ImU32 cn=ImGui::GetColorU32(uiColors[GUI_COLOR_PIANO_ROLL_NOTE]);
+  for (int o=0;o<ordersLen;o++) {
+    float ox=p.x+w*(float)o/(float)ordersLen;
+    dl->AddLine(ImVec2(ox,p.y),ImVec2(ox,p.y+height),ImGui::GetColorU32(uiColors[GUI_COLOR_PIANO_ROLL_GRID]));
+    DivPattern* pat=e->curPat[prChan].getPattern(e->curSubSong->orders.ord[prChan][o],false);
+    int lo=179, hi=0;
+    for (int r=0;r<patLen;r++) {
+      short nv=pat->newData[r][DIV_PAT_NOTE];
+      if (prIsNote(nv)) { lo=ImMin(lo,(int)nv); hi=ImMax(hi,(int)nv); }
+    }
+    lo=ImMin(lo,hi-24);
+    for (int r=0;r<patLen;r++) {
+      short nv=pat->newData[r][DIV_PAT_NOTE];
+      if (!prIsNote(nv)) continue;
+      float y=p.y+2.0f+(height-5.0f)*(float)(hi-nv)/(float)ImMax(hi-lo,1);
+      float x=ox+w*(float)r/rows;
+      dl->AddRectFilled(ImVec2(x,y),ImVec2(ImMax(x+w*(float)prInferDuration(pat,r,patLen)/rows,x+1.0f),y+1.5f*dpiScale),cn);
+    }
+  }
+  float rowW=ImMax(12.0f*dpi*prZoom,1.0f);
+  float a=prSyncScrollX/rowW, b=ImMin(a+w/rowW,rows);
+  float xa=p.x+w*a/rows, xb=p.x+w*b/rows;
+  if (e->isPlaying()) {
+    float px=p.x+w*((float)playOrder*patLen+oldRow)/rows;
+    dl->AddLine(ImVec2(px,p.y),ImVec2(px,p.y+height),ImGui::GetColorU32(uiColors[GUI_COLOR_PATTERN_PLAY_HEAD]),1.5f);
+  }
+  dl->AddRectFilled(ImVec2(xa,p.y),ImVec2(xb,p.y+height),IM_COL32(255,255,255,35),2.0f);
+  dl->AddRect(ImVec2(xa,p.y),ImVec2(xb,p.y+height),IM_COL32(255,255,255,150),2.0f);
+
+  float mx=ImGui::GetMousePos().x, grip=5.0f*dpiScale;
+  int part=(fabsf(mx-xa)<grip)?1:(fabsf(mx-xb)<grip)?2:0;
+  if (ImGui::IsItemActivated()) {
+    prOverPart=part;
+    // outside the handle: jump there first
+    if (part==0&&(mx<xa||mx>xb)) prSyncScrollX=ImMax((mx-p.x)/w*rows*rowW-w*0.5f,0.0f);
+  }
+  if (ImGui::IsItemActive()) part=prOverPart;
+  if ((ImGui::IsItemHovered()||ImGui::IsItemActive())&&part) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+  if (ImGui::IsItemActive()&&ImGui::GetIO().MouseDelta.x!=0.0f) {
+    float at=ImClamp((mx-p.x)/w,0.0f,1.0f)*rows;
+    if (part==0) prSyncScrollX=ImMax(prSyncScrollX+ImGui::GetIO().MouseDelta.x/w*rows*rowW,0.0f);
+    else {
+      if (part==1) a=ImMin(at,b-1.0f); else b=ImMax(at,a+1.0f);
+      prZoom=ImClamp(w/((b-a)*12.0f*dpi),0.125f,16.0f);
+      prPrevZoom=prZoom;
+      prSyncScrollX=a*ImMax(12.0f*dpi*prZoom,1.0f);
+    }
+  }
+}
+
+// mouse in the note grid
+void FurnaceGUI::prGridMouse(const PrGrid& g) {
+  ImGuiIO& io=ImGui::GetIO();
+  ImDrawList* dl=ImGui::GetWindowDrawList();
+  ImVec2 mp=ImGui::GetMousePos();
+  int patLen=g.patLen;
+  bool lClick=g.hovered&&ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+  bool rClick=g.hovered&&ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+  bool inKeys=(mp.x<g.x0+g.pianoW);
+  int mnote=ImClamp(179-(int)floorf((mp.y-g.oy)/g.noteH),0,179);
+
+  if (g.hovered&&ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) prDrag=(prDrag==PR_NONE)?PR_PAN:prDrag;
+  if (prDrag==PR_NONE&&g.hovered&&inKeys) {
+    ImGui::SetTooltip("%s",noteNames[mnote]);
+    if (lClick) prDrag=PR_KEYS;
+  }
+  if (prDrag==PR_KEYS) {
+    if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) prPreviewOn(prChan,-1,mnote);
+    else { prPreviewOff(); prDrag=PR_NONE; }
+    return;
+  }
+  if (prDrag==PR_PAN) {
+    prPanDX-=io.MouseDelta.x;
+    prPanDY-=io.MouseDelta.y;
+    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Middle)) prDrag=PR_NONE;
+    return;
+  }
+  if (prDrag==PR_NONE&&(!g.hovered||inKeys)) return;
+
+  // the click decides which order is edited
+  float songRow=(mp.x-g.ox-g.pianoW)/g.rowW;
+  int hoverOrd=ImClamp((int)floorf(songRow/(float)patLen),0,g.ordersLen-1);
+  if (prDrag==PR_NONE) {
+    if (hoverOrd!=prEditOrd) {
+      if (!lClick&&!rClick) return;
+      prEditOrd=curOrder=hoverOrd;
+      prSelOrd=hoverOrd;
+      prSel.clear();
+    }
+  }
+  float rowF=songRow-(float)prEditOrd*patLen;
+  int mrow=ImClamp((int)floorf(rowF),0,patLen-1);
+  int snap=prSnapRows();
+  int srow=mrow/snap*snap;
+  float left=g.ox+g.pianoW+(float)prEditOrd*patLen*g.rowW;
+  auto noteY=[&](int n) { return g.oy+(float)(179-n)*g.noteH; };
+
+  int chan=prChan;
+  int hit=(prDrag==PR_NONE)?prFindNote(mrow,mnote,chan):-1;
+  PrNote under;
+  bool edge=false;
+  if (hit>=0) {
+    under=prLiftNote(prPat(chan)->newData,patLen,hit,chan);
+    float w=(under.end-under.row)*g.rowW;
+    edge=(mp.x>left+under.end*g.rowW-ImMin(7.0f*(float)dpiScale,w*0.35f));
+  }
+  bool editTool=(prTool==PR_TOOL_DRAW||prTool==PR_TOOL_PAINT||prTool==PR_TOOL_SELECT);
+
+  auto startMove=[&](int kind) {
+    prUndoBegin();
+    prSaveRows();
+    prDrag=kind;
+    prDragMoved=false;
+    prDragDR=prDragDN=prDragDL=0;
+  };
+
+  if (prDrag==PR_NONE) {
+    if (hit>=0&&editTool&&!io.KeyCtrl) ImGui::SetMouseCursor(edge?ImGuiMouseCursor_ResizeEW:ImGuiMouseCursor_ResizeAll);
+    if (hit>=0&&prNoteTooltip&&!lClick) {
+      String t=fmt::sprintf(_("%s  length %d"),noteNames[mnote],under.end-under.row);
+      if (under.rows[0][DIV_PAT_VOL]>=0) t+=fmt::sprintf(_("  volume %d"),under.rows[0][DIV_PAT_VOL]);
+      short ins=under.rows[0][DIV_PAT_INS];
+      if (ins>=0&&ins<(int)e->song.ins.size()) t+=fmt::sprintf("  %.2X: %s",ins,e->song.ins[ins]->name);
+      ImGui::SetTooltip("%s",t.c_str());
+    }
+    if (hit<0&&(prTool==PR_TOOL_DRAW||prTool==PR_TOOL_PAINT)&&!io.KeyCtrl) {
+      // where a click would put the note
+      float hy=noteY(prSnapScale(mnote));
+      dl->AddRectFilled(ImVec2(left+srow*g.rowW,hy),ImVec2(left+ImMin(srow+prPaintLen,patLen)*g.rowW,hy+g.noteH),IM_COL32(255,255,255,28));
+    }
+    if (hit>=0&&prTool==PR_TOOL_SLICE&&srow>hit) {
+      dl->AddLine(ImVec2(left+srow*g.rowW,noteY(mnote)),ImVec2(left+srow*g.rowW,noteY(mnote)+g.noteH),IM_COL32(255,90,90,255),2.0f);
+    }
+    if (io.KeyAlt&&!io.KeyCtrl&&io.MouseWheel!=0.0f) {
+      if (hit>=0) {
+        // the group follows if the note is part of the selection
+        int step=ImMax(g.volMax/32,1)*((io.MouseWheel>0.0f)?1:-1);
+        std::vector<PrNote> notes=prSel.count({chan,hit})?prSelNotes():std::vector<PrNote>(1,under);
+        prUndoBegin();
+        for (const PrNote& n:notes) {
+          short& vol=prPat(n.chan)->newData[n.row][DIV_PAT_VOL];
+          vol=(short)ImClamp(((vol<0)?g.volMax:(int)vol)+step,0,g.volMax);
+        }
+        prUndoEnd(); MARK_MODIFIED;
+      } else {
+        prNoteH=ImClamp(prNoteH*powf(1.15f,io.MouseWheel),3.0f,48.0f);
+        prPanDY+=(mp.y-g.oy)*(prNoteH*(float)dpiScale/g.noteH-1.0f);
+      }
+    }
+
+    if (lClick||rClick) {
+      prFxSelR0=prFxSelR1=-1;
+      prDragMouse=mp;
+      prDragRowF=rowF;
+      prDragNote=mnote;
+      prDragButton=lClick?ImGuiMouseButton_Left:ImGuiMouseButton_Right;
+    }
+    if (lClick) {
+      if (hit>=0) {
+        prPaintLen=under.end-under.row;
+        if (under.rows[0][DIV_PAT_VOL]>=0) prPaintVol=under.rows[0][DIV_PAT_VOL];
+      }
+      if (io.KeyCtrl||(prTool==PR_TOOL_SELECT&&hit<0)) {
+        prDrag=PR_SELECT;
+        prDragMoved=false;
+        if (!io.KeyShift) prSel.clear();
+        prSelBase=prSel;
+        prDragHit=(hit>=0)?std::make_pair(chan,hit):std::make_pair(-1,-1);
+      } else if (prTool==PR_TOOL_ZOOM) {
+        prDrag=PR_ZOOM;
+      } else if (prTool==PR_TOOL_PLAY) {
+        cursor.y=mrow;
+        e->setOrder((unsigned char)prEditOrd);
+        play(mrow);
+      } else if (prTool==PR_TOOL_DELETE) {
+        prUndoBegin();
+        prDrag=PR_ERASE;
+      } else if (prTool==PR_TOOL_SLICE) {
+        if (hit>=0&&srow>hit) {
+          prUndoBegin();
+          prSplitNote(prPat(chan)->newData,patLen,srow);
+          prUndoEnd(); MARK_MODIFIED;
+          if (prSel.count({chan,hit})) prSel.insert({chan,srow});
+        }
+      } else if (hit>=0) {
+        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)&&!edge) {
+          prPropChan=chan;
+          prPropRow=hit;
+          prOpenProps=true;
+        } else {
+          bool inSel=prSel.count({chan,hit})>0;
+          if (!inSel) prSel.clear();
+          if (!inSel&&prTool==PR_TOOL_SELECT) { prSel.insert({chan,hit}); inSel=true; }
+          prDragBuf=inSel?prSelNotes():std::vector<PrNote>(1,under);
+          prDragSel=inSel;
+          prDragClone=io.KeyShift&&!edge;
+          prDragRow=hit;
+          prDragEnd=under.end;
+          startMove(edge?PR_RESIZE:PR_MOVE);
+          if (!edge) prPreviewOn(chan,hit,mnote);
+        }
+      } else {
+        // new note
+        int note=prSnapScale(mnote);
+        int len=ImClamp(prPaintLen,1,patLen-srow);
+        chan=prFreeChan(srow,len);
+        prSel.clear();
+        prDragChan=chan;
+        prDragRow=srow;
+        prPaintCell=0;
+        int kind=(prTool==PR_TOOL_PAINT)?PR_PAINT:(io.KeyShift?PR_RESIZE:PR_PLACE);
+        startMove(kind);
+        prPlaceNote(prPat(chan)->newData,patLen,srow,len,note,(curIns>=0)?curIns:prevIns,(prPaintVol>=0)?ImMin(prPaintVol,g.volMax):g.volMax);
+        MARK_MODIFIED;
+        if (kind==PR_RESIZE) {
+          prSaveRows();
+          prDragBuf=std::vector<PrNote>(1,prLiftNote(prPat(chan)->newData,patLen,srow,chan));
+          prDragEnd=prDragBuf[0].end;
+          prDragSel=false;
+        }
+        prPreviewOn(chan,srow,note);
+      }
+    } else if (rClick) {
+      if (io.KeyCtrl) {
+        prDrag=PR_ZOOM;
+      } else if (prTool==PR_TOOL_ZOOM) {
+        prZoom=ImClamp(prZoom/1.5f,0.125f,16.0f);
+      } else {
+        prUndoBegin();
+        prDrag=PR_ERASE;
+        // a note off or release line can be clicked away too
+        int r=ImClamp((int)(rowF+0.5f),0,patLen-1);
+        short& nv=prPat(prChan)->newData[r][DIV_PAT_NOTE];
+        if (hit<0&&prIsSpecial(nv)&&(r==0||prNoteAt(prPat(prChan)->newData,r-1)<0)&&fabsf(rowF-(float)r)*g.rowW<5.0f*dpiScale) { nv=-1; MARK_MODIFIED; }
+      }
+    }
+    if (prDrag==PR_NONE) return;
+  }
+
+  bool down=ImGui::IsMouseDown(prDragButton);
+  if (fabsf(mp.x-prDragMouse.x)+fabsf(mp.y-prDragMouse.y)>4.0f*dpiScale) prDragMoved=true;
+  int ins=(curIns>=0)?curIns:prevIns;
+  int vol=(prPaintVol>=0)?ImMin(prPaintVol,g.volMax):g.volMax;
+
+  // keep going past the edge of the view
+  if (down&&prDragMoved&&prDrag!=PR_ERASE&&prDrag!=PR_ZOOM) {
+    float step=8.0f*dpiScale;
+    if (mp.x>g.x1-4.0f&&rowF<(float)patLen) prPanDX+=step;
+    if (mp.x<g.x0+g.pianoW&&rowF>0.0f) prPanDX-=step;
+    if (mp.y>g.y1) prPanDY+=step;
+    if (mp.y<g.y0) prPanDY-=step;
+  }
+
+  switch (prDrag) {
+    case PR_PLACE: {
+      if (!down||!prDragMoved) break;
+      int dr=srow-prDragRow, dn=mnote-prDragNote;
+      if (dr==prDragDR&&dn==prDragDN) break;
+      prDragDR=dr; prDragDN=dn;
+      int note=prSnapScale(mnote);
+      prRestoreRows();
+      prPlaceNote(prPat(prDragChan)->newData,patLen,srow,ImMin(prPaintLen,patLen-srow),note,ins,vol);
+      MARK_MODIFIED;
+      prPreviewOn(prDragChan,srow,note);
+      break;
+    }
+    case PR_MOVE: {
+      if (!down||!prDragMoved) break;
+      ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+      int dr=(int)floorf(rowF)-(int)floorf(prDragRowF), dn=mnote-prDragNote;
+      if (dr!=0&&snap>1) dr=(int)floorf((float)(prDragRow+dr)/(float)snap+0.5f)*snap-prDragRow;
+      if (io.KeyShift&&!prDragClone) { if (abs(dr)*g.rowW>abs(dn)*g.noteH) dn=0; else dr=0; }
+      prClampMove(prDragBuf,dr,dn);
+      if (dr==prDragDR&&dn==prDragDN) break;
+      prDragDR=dr; prDragDN=dn;
+      prRestoreRows();
+      if (dr!=0||dn!=0) prMoveNotes(prDragBuf,dr,dn,prDragClone,dn!=0);
+      if (prDragSel) prSelectNotes(prDragBuf,dr);
+      prPreviewOn(prDragBuf[0].chan,prDragBuf[0].row+dr,prSnapScale(ImClamp(prDragNote+dn,0,179)));
+      break;
+    }
+    case PR_RESIZE: {
+      ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+      if (!down||!prDragMoved) break;
+      int end=ImClamp(((int)floorf(rowF/(float)snap)+1)*snap,prDragRow+1,patLen);
+      int dl=end-prDragEnd;
+      if (dl==prDragDL) break;
+      prDragDL=dl;
+      prRestoreRows();
+      for (const PrNote& n:prDragBuf) {
+        int got=prSetLength(prPat(n.chan)->newData,patLen,n.row,ImMax(n.end-n.row+dl,1));
+        if (n.row==prDragRow) prPaintLen=got-n.row;
+      }
+      MARK_MODIFIED;
+      break;
+    }
+    case PR_PAINT: {
+      if (!down) break;
+      int len=ImMax(prPaintLen,1);
+      len=(len+snap-1)/snap*snap;
+      int cell=(int)floorf((float)(mrow-prDragRow)/(float)len);
+      int note=prSnapScale(mnote);
+      while (cell!=prPaintCell) {
+        prPaintCell+=(cell>prPaintCell)?1:-1;
+        int r=prDragRow+prPaintCell*len;
+        if (r<0||r>=patLen) continue;
+        int ch=prFreeChan(r,1);
+        prPlaceNote(prPat(ch)->newData,patLen,r,prPaintLen,note,ins,vol);
+        MARK_MODIFIED;
+        prPreviewOn(ch,r,note);
+      }
+      break;
+    }
+    case PR_ERASE: {
+      if (!down) break;
+      // every cell between the last position and this one
+      int r0=(int)floorf(prDragRowF), n0=prDragNote;
+      int steps=ImMax(ImMax(abs(mrow-r0),abs(mnote-n0)),1);
+      for (int i=0;i<=steps;i++) {
+        int r=ImClamp(r0+(mrow-r0)*i/steps,0,patLen-1), n=n0+(mnote-n0)*i/steps, ch=prChan;
+        int at=prFindNote(r,n,ch);
+        if (at<0) continue;
+        prSel.erase({ch,at});
+        prEraseNotes({prLiftNote(prPat(ch)->newData,patLen,at,ch)});
+      }
+      prDragRowF=(float)mrow;
+      prDragNote=mnote;
+      break;
+    }
+    case PR_SELECT:
+    case PR_ZOOM: {
+      int r0=ImClamp((int)floorf(ImMin(prDragRowF,rowF)),0,patLen-1), r1=ImClamp((int)floorf(ImMax(prDragRowF,rowF)),0,patLen-1);
+      int nLo=ImMin(prDragNote,mnote), nHi=ImMax(prDragNote,mnote);
+      if (prDragMoved&&prDrag==PR_SELECT) {
+        prSel=prSelBase;
+        prSelectArea(r0,r1,nLo,nHi);
+      }
+      if (prDragMoved&&down) {
+        ImVec2 a(left+prDragRowF*g.rowW,noteY(prDragNote)+g.noteH*0.5f);
+        ImVec2 lo(ImMin(a.x,mp.x),ImMin(a.y,mp.y)), hi(ImMax(a.x,mp.x),ImMax(a.y,mp.y));
+        dl->AddRectFilled(lo,hi,prColorMulAlpha(uiColors[GUI_COLOR_PIANO_ROLL_SELECTION],0.6f));
+        dl->AddRect(lo,hi,IM_COL32(255,255,255,170));
+      }
+      if (down) break;
+      if (prDrag==PR_ZOOM) {
+        if (prDragMoved) {
+          float w=g.x1-g.x0-g.pianoW;
+          prZoom=ImClamp(w/((float)(r1-r0+1)*12.0f*(float)dpiScale),0.125f,16.0f);
+          prPrevZoom=prZoom;
+          prSyncScrollX=((float)prEditOrd*patLen+(float)r0)*ImMax(12.0f*(float)dpiScale*prZoom,1.0f);
+          float h=g.y1-g.y0;
+          prNoteH=ImClamp(h/((float)(nHi-nLo+1)*(float)dpiScale),3.0f,48.0f);
+          prPanDY=((179.5f-(float)(nHi+nLo)*0.5f)*prNoteH*(float)dpiScale-h*0.5f)-(g.y0-g.oy);
+        } else if (prDragButton==ImGuiMouseButton_Left) {
+          prZoom=ImClamp(prZoom*1.5f,0.125f,16.0f);
+        }
+      } else if (!prDragMoved&&prDragHit.first>=0) {
+        if (prSelBase.count(prDragHit)) prSel.erase(prDragHit); else prSel.insert(prDragHit);
+      }
+      break;
+    }
+    default:
+      break;
+  }
+  if (!down) {
+    prDrag=PR_NONE;
+    prDragBuf.clear();
+    prPreviewOff();
+    prUndoEnd();
+  }
 }
 
 void FurnaceGUI::drawPianoRoll() {
+  prFocused=false;
   if (!pianoRollOpen) return;
 
   ImGui::SetNextWindowSizeConstraints(ImVec2(420*dpiScale,300*dpiScale),ImVec2(FLT_MAX,FLT_MAX));
+  ImGui::SetNextWindowSize(ImVec2(1000.0f*dpiScale,640.0f*dpiScale),ImGuiCond_FirstUseEver);
   if (!ImGui::Begin("Piano Roll##pianoRoll",&pianoRollOpen,
       ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse)) {
     ImGui::End(); return;
@@ -1269,169 +1713,8 @@ void FurnaceGUI::drawPianoRoll() {
     }
   }
 
-  {
-    String chBtnLbl=fmt::sprintf("Ch %d: %s###prChBtn",prChan+1,e->getChannelName(prChan));
-    if (ImGui::Button(chBtnLbl.c_str())) ImGui::OpenPopup("##prChPop");
-    if (ImGui::IsItemHovered()) {
-      int dw=-(int)ImGui::GetIO().MouseWheel;
-      if (dw) { prChan=ImClamp(prChan+dw,0,totalChans-1); prChanEnd=prChan; prPolyEnabled=false; prSelRow0=prSelRow1=-1; }
-      ImGui::SetTooltip("Active channel\nClick to pick  |  Scroll to change");
-    }
-    ImGui::SameLine();
-  }
-
-  {
-    bool polyHasGrps=!prPolyGroups.empty();
-    if (prPolyEnabled) ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(0.12f,0.38f,0.68f,0.9f));
-    else if (polyHasGrps) ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(0.18f,0.25f,0.38f,0.8f));
-    String polyLbl=prPolyEnabled
-      ?fmt::sprintf("Poly: Ch%d-%d###prPolyBtn",prChan+1,prChanEnd+1)
-      :"Poly###prPolyBtn";
-    if (ImGui::Button(polyLbl.c_str())) ImGui::OpenPopup("##prPolyPop");
-    if (prPolyEnabled||polyHasGrps) ImGui::PopStyleColor();
-    if (ImGui::IsItemHovered()) {
-      if (prPolyEnabled) ImGui::SetTooltip("Polyphony ON: Ch%d-Ch%d\nClick to manage groups",prChan+1,prChanEnd+1);
-      else if (polyHasGrps) ImGui::SetTooltip("%d poly group(s) defined\nClick to manage",(int)prPolyGroups.size());
-      else ImGui::SetTooltip("Polyphonic multi-channel editing\nClick to set up groups");
-    }
-    ImGui::SameLine();
-  }
-
-  drawPianoRollChannelPopup(totalChans);
-
-  drawPianoRollPolyPopup(totalChans);
-  ImGui::SetNextItemWidth(90*dpiScale);
-  ImGui::SliderFloat("W##prZ",&prZoom,0.125f,16.0f,"%.2fx");
-  if (ImGui::IsItemHovered()) {
-    ImGui::SetTooltip("Horizontal zoom (scroll here or in grid to zoom)\nRight-click to reset");
-    float wh=ImGui::GetIO().MouseWheel;
-    if (wh!=0.0f&&!ImGui::GetIO().KeyShift&&!ImGui::GetIO().KeyCtrl) {
-      prZoom=ImClamp(prZoom*powf(1.15f,wh),0.125f,16.0f);
-    }
-  }
-  if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) prZoom=1.0f;
-  ImGui::SameLine();
-  ImGui::SetNextItemWidth(70*dpiScale);
-  ImGui::SliderFloat("H##prH",&prNoteH,2.0f,64.0f,"%.0f");
-  if (ImGui::IsItemHovered()) {
-    ImGui::SetTooltip("Note row height in pixels (scroll here to adjust)\nRight-click to reset");
-    float wh=ImGui::GetIO().MouseWheel;
-    if (wh!=0.0f&&!ImGui::GetIO().KeyShift&&!ImGui::GetIO().KeyCtrl) {
-      prNoteH=ImClamp(prNoteH+wh,2.0f,64.0f);
-    }
-  }
-  if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) prNoteH=8.0f;
-  ImGui::SameLine();
-  ImGui::Checkbox("All##prAC",&prShowAllChans);
-  if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show all other channels as faint ghost notes");
-  ImGui::SameLine();
-  ImGui::Checkbox("Follow##prFollow",&prFollow);
-  if (ImGui::IsItemHovered()) ImGui::SetTooltip("Auto-scroll to follow the playhead during playback");
-  ImGui::SameLine();
-  ImGui::Separator(); ImGui::SameLine();
-  {
-    static const char* modeLabels[]={"D##prMod","S##prMod","P##prMod"};
-    static const char* modeTips[]={"Draw (D): click places a note of length N; drag right to size it.\nDrag a note body to move (Ctrl+drag to duplicate), its right edge to resize.\nRight-click a note to delete (drag to erase a swipe).","Select (S): click/drag to select; drag selection to move (Ctrl+drag to duplicate).\nRight-click a note to delete.","Paint (P): drag to paint a continuous run.\nRight-click a note to delete."};
-    for (int m=0;m<3;m++) {
-      if (m>0) ImGui::SameLine(0,2.0f*(float)dpiScale);
-      bool active=(prMode==m);
-      if (active) ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(0.18f,0.45f,0.82f,1.0f));
-      if (ImGui::SmallButton(modeLabels[m])) prMode=m;
-      if (active) ImGui::PopStyleColor();
-      if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s",modeTips[m]);
-    }
-  }
-  ImGui::SameLine(0,6.0f*(float)dpiScale);
-  ImGui::TextDisabled("N:%d",prPaintLen);
-  if (ImGui::IsItemHovered()) ImGui::SetTooltip("Default note length: %d row(s)\nDrag a new note (or resize one) to change it; click an existing note to pick it up.\nCtrl+Shift+Left/Right adjusts length (resizes the selection if there is one)",prPaintLen);
-  ImGui::SameLine();
-  ImGui::Separator();
-  ImGui::SameLine();
-  {
-    static const char* scaleTypeNames2[]={"Scale: Off","Major","Minor","Dorian","Phrygian","Lydian","Maj Penta","Min Penta","Harm Minor","Harm Major","Whole Tone"};
-    static const char* rootNames2[]={"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
-    ImGui::SetNextItemWidth(104*dpiScale);
-    if (ImGui::BeginCombo("##scType",scaleTypeNames2[prScaleType])) {
-      for (int i=0;i<11;i++) {
-        if (ImGui::Selectable(scaleTypeNames2[i],prScaleType==i)) prScaleType=i;
-        if (prScaleType==i) ImGui::SetItemDefaultFocus();
-      }
-      ImGui::EndCombo();
-    }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Snap placed notes to a musical scale\nOff = free placement");
-    if (prScaleType>0) {
-      ImGui::SameLine();
-      ImGui::SetNextItemWidth(52*dpiScale);
-      if (ImGui::BeginCombo("##scRoot",rootNames2[prScaleRoot])) {
-        for (int i=0;i<12;i++) {
-          bool sel=(prScaleRoot==i);
-          if (ImGui::Selectable(rootNames2[i],sel)) prScaleRoot=i;
-          if (sel) ImGui::SetItemDefaultFocus();
-        }
-        ImGui::EndCombo();
-      }
-      if (ImGui::IsItemHovered()) ImGui::SetTooltip("Root note of the selected scale");
-    }
-  }
-  ImGui::SameLine();
-  if (ImGui::Button("View\xef\x83\x83##prView")) ImGui::OpenPopup("prViewMenu");
-  if (ImGui::IsItemHovered()) ImGui::SetTooltip("Display and quantize options");
-  if (ImGui::BeginPopup("prViewMenu")) {
-    ImGui::Checkbox("Pitch Slides##pvPS",&prShowPitchSlide);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Draw lines showing pitch slide effects (01/02/03)");
-    ImGui::Checkbox("Volume Bars##pvVB",&prShowVolBars);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show volume as a bar at the bottom of each note");
-    ImGui::Checkbox("Color by Instrument##pvCI",&prColorByIns);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Tint notes by their instrument index");
-    ImGui::Checkbox("Note Tooltip##pvNT",&prNoteTooltip);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show note name + instrument on hover");
-    ImGui::Separator();
-    ImGui::Checkbox("FX Overlay##pvFXO",&prFxViewAll);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show all FX lanes as faint ghost bars behind the active lane");
-    ImGui::Checkbox("FX Rows##pvFXR",&prFxRows);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show each FX lane as a separate editable row (replaces bar chart)");
-    ImGui::EndPopup();
-  }
-  {
-    float btnW=ImGui::CalcTextSize("?").x+ImGui::GetStyle().FramePadding.x*2;
-    ImGui::SameLine(ImGui::GetWindowWidth()-btnW-ImGui::GetStyle().WindowPadding.x);
-    if (ImGui::SmallButton("?##prKbdCfg")) prKbdShowConfig=!prKbdShowConfig;
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Piano roll key bindings");
-    if (prKbdShowConfig) {
-      ImVec2 winPos=ImGui::GetWindowPos();
-      ImGui::SetNextWindowPos(ImVec2(winPos.x+ImGui::GetWindowWidth(),ImGui::GetItemRectMax().y),ImGuiCond_Appearing,ImVec2(1.0f,0.0f));
-      ImGui::SetNextWindowSize(ImVec2(260.0f*(float)dpiScale,0),ImGuiCond_Appearing);
-      if (ImGui::Begin("Piano Roll Keys##prKbdWin",&prKbdShowConfig,ImGuiWindowFlags_NoScrollbar)) {
-        ImGui::TextDisabled("Tools (number = mode key)");
-        ImGui::BulletText("D — Draw: click places a note of length N,\n     drag right to set its length");
-        ImGui::BulletText("S — Select: click/drag to box-select");
-        ImGui::BulletText("P — Paint: drag to paint a continuous run");
-        ImGui::Separator();
-        ImGui::TextDisabled("Editing");
-        ImGui::BulletText("Drag a note body — move");
-        ImGui::BulletText("Ctrl+drag — duplicate (clone) the note/selection");
-        ImGui::BulletText("Drag a note's right edge — resize");
-        ImGui::BulletText("Right-click a note — delete (drag = erase swipe)");
-        ImGui::BulletText("Right-click empty — context menu");
-        ImGui::BulletText("Ctrl+Shift+\xe2\x86\x90\xe2\x86\x92 — shorten / lengthen\n     (resizes the selection, else the default length N)");
-        ImGui::Separator();
-        ImGui::TextDisabled("Navigation");
-        ImGui::BulletText("Ctrl+scroll — zoom in/out");
-        ImGui::BulletText("Shift+scroll — scroll horizontally");
-        ImGui::BulletText("Middle-drag — pan");
-        ImGui::Separator();
-        ImGui::TextDisabled("Selection");
-        ImGui::BulletText("Shift+drag or Ctrl+drag — box select (any mode)");
-        ImGui::BulletText("Shift+\xe2\x86\x91\xe2\x86\x93 — transpose \xc2\xb1" "1 semitone");
-        ImGui::BulletText("Ctrl+Shift+\xe2\x86\x91\xe2\x86\x93 — transpose \xc2\xb1 octave");
-        ImGui::BulletText("Shift+\xe2\x86\x90\xe2\x86\x92 — move selection \xc2\xb1" "1 row");
-        ImGui::BulletText("Ctrl+A — select all");
-        ImGui::BulletText("Ctrl+C / Ctrl+X / Ctrl+V — copy / cut / paste");
-        ImGui::BulletText("Delete — erase selection (clears all row data)");
-      }
-      ImGui::End();
-    }
-  }
+  prFocused=ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows)&&!ImGui::GetIO().WantTextInput;
+  drawPianoRollToolbar(totalChans);
 
   float availH=ImGui::GetContentRegionAvail().y;
   float availW=ImGui::GetContentRegionAvail().x;
@@ -1440,25 +1723,29 @@ void FurnaceGUI::drawPianoRoll() {
   const float rowW=ImMax(12.0f*(float)dpiScale*prZoom,1.0f);
   const int   NOTES=180;
   const float pianoW=56.0f*(float)dpiScale;
-  const float timelineH=ImMax(prTimelineH*(float)dpiScale,14.0f*(float)dpiScale);
+  const float timelineH=20.0f*(float)dpiScale;
+  const float overviewH=16.0f*(float)dpiScale;
   const float splitterH=6.0f*(float)dpiScale;
   const float effectLaneH=ImMax(prEffectLaneH*(float)dpiScale,40.0f*(float)dpiScale);
-  const float fxRowH=ImGui::GetFrameHeightWithSpacing();
-  const float noteAreaH=ImMax(availH-timelineH-splitterH*2-effectLaneH-fxRowH*1.2f,60.0f*(float)dpiScale);
+  const float noteAreaH=ImMax(availH-overviewH-timelineH-splitterH-effectLaneH-ImGui::GetFrameHeight()-ImGui::GetStyle().ItemSpacing.y*5.0f,60.0f*(float)dpiScale);
   const float noteAreaW=availW;
   const float totalH=NOTES*noteH;
 
-  if (e->isPlaying()&&playOrder>=0&&playOrder<e->curSubSong->ordersLen)
+  // a drag stays in the order it began in while the song plays on
+  bool prBusy=(prUndoOrd>=0||prDrag!=PR_NONE);
+  if (e->isPlaying()&&prFollow&&!prBusy&&playOrder>=0&&playOrder<e->curSubSong->ordersLen)
     curOrder=playOrder;
 
-  int ord=curOrder;
+  int ord=prBusy?prEditOrd:curOrder;
   if (ord<0) ord=0;
   if (ord>=e->curSubSong->ordersLen) ord=e->curSubSong->ordersLen-1;
   if (ord<0) { ImGui::Text("No orders."); ImGui::End(); return; }
+  prEditOrd=ord;
 
-  if (prPreviewTimer>0) {
-    prPreviewTimer--;
-    if (prPreviewTimer==0&&prPreviewChan>=0) { e->noteOff(prPreviewChan); prPreviewChan=-1; }
+  if (!prBusy&&(prSelOrd!=ord||prSelChan!=prChan)) {
+    prSel.clear();
+    prSelOrd=ord;
+    prSelChan=prChan;
   }
 
   int patIdx=e->curSubSong->orders.ord[prChan][ord];
@@ -1467,7 +1754,6 @@ void FurnaceGUI::drawPianoRoll() {
 
   int patLen=e->curSubSong->patLen;
   if (patLen<=0) { ImGui::Text("Pattern is empty."); ImGui::End(); return; }
-  int effectCols=ImMax((int)e->curPat[prChan].effectCols,1);
   int volMax=e->getMaxVolumeChan(prChan);
   if (volMax<=0) volMax=0xff;
 
@@ -1476,11 +1762,6 @@ void FurnaceGUI::drawPianoRoll() {
   int ordersLen=e->curSubSong->ordersLen;
   const float allW=totalW*(float)ordersLen;
 
-  int selR0=ImMin(prSelRow0,prSelRow1), selR1=ImMax(prSelRow0,prSelRow1);
-  int selN0=ImMin(prSelN0,prSelN1),    selN1=ImMax(prSelN0,prSelN1);
-  bool hasSel=(prSelRow0>=0&&prSelRow1>=0&&prSelN0>=0&&prSelN1>=0);
-
-
   ImU32 cKeyW    =ImGui::ColorConvertFloat4ToU32(uiColors[GUI_COLOR_PIANO_ROLL_KEY_WHITE]);
   ImU32 cKeyB    =ImGui::ColorConvertFloat4ToU32(uiColors[GUI_COLOR_PIANO_ROLL_KEY_BLACK]);
   ImU32 cKeyBrd  =ImGui::ColorConvertFloat4ToU32(uiColors[GUI_COLOR_PIANO_ROLL_KEY_BORDER]);
@@ -1488,7 +1769,6 @@ void FurnaceGUI::drawPianoRoll() {
   ImU32 cGridHi1 =ImGui::ColorConvertFloat4ToU32(uiColors[GUI_COLOR_PIANO_ROLL_GRID_HI1]);
   ImU32 cGridHi2 =ImGui::ColorConvertFloat4ToU32(uiColors[GUI_COLOR_PIANO_ROLL_GRID_HI2]);
   ImVec4 cNote4  =uiColors[GUI_COLOR_PIANO_ROLL_NOTE];
-  ImU32 cSel     =ImGui::ColorConvertFloat4ToU32(uiColors[GUI_COLOR_PIANO_ROLL_SELECTION]);
   ImU32 cHead    =ImGui::ColorConvertFloat4ToU32(uiColors[GUI_COLOR_PATTERN_PLAY_HEAD]);
   int hiA=ImMax((int)e->curSubSong->hilightA,1);
   int hiB=ImMax((int)e->curSubSong->hilightB,1);
@@ -1502,59 +1782,38 @@ void FurnaceGUI::drawPianoRoll() {
   }
   prWasPlaying=isPlaying;
 
-  if (isPlaying) {
-    if (prFollow) {
-      float absX=pianoW+(float)ord*totalW+oldRow*rowW;
-      float target=ImMax(absX-noteAreaW*prFollowOffset,0.0f);
-
-
-      if (prFollowScrollTarget<0.0f||fabsf(target-prFollowScrollTarget)>=rowW*0.5f) {
-        prFollowScrollTarget=target;
-        prSyncScrollX=target;
-      }
-      prSnapTargetOrd=-1;
-    } else {
-      bool orderChanged=(prFollowPrevPlayOrd<0||playOrder!=prFollowPrevPlayOrd);
-      bool zoomChanged=(prZoom!=prPrevZoom);
-      if (orderChanged||zoomChanged) {
-        if (orderChanged&&prZoom<1.0f) prZoom=1.0f;
-        prSnapTargetOrd=ord;
-      }
-      prFollowScrollTarget=-1.0f;
+  if (isPlaying&&prFollow&&!prBusy) {
+    float absX=pianoW+(float)ord*totalW+oldRow*rowW;
+    float target=ImMax(absX-noteAreaW*prFollowOffset,0.0f);
+    if (prFollowScrollTarget<0.0f||fabsf(target-prFollowScrollTarget)>=rowW*0.5f) {
+      prFollowScrollTarget=target;
+      prSyncScrollX=target;
     }
-    prFollowPrevPlayOrd=playOrder;
   } else {
-    prFollowPrevPlayOrd=-1;
-    prSnapTargetOrd=-1;
     prFollowScrollTarget=-1.0f;
   }
-  // Ctrl+scroll zooms (works during playback too)
-  if (ImGui::GetIO().KeyCtrl&&!ImGui::GetIO().KeyShift) {
+  bool mouseIn=ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows|ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+  if (mouseIn&&ImGui::GetIO().KeyCtrl&&!ImGui::GetIO().KeyShift) {
     float wh=ImGui::GetIO().MouseWheel;
     if (wh!=0.0f) prZoom=ImClamp(prZoom*powf(1.18f,wh),0.125f,16.0f);
   }
-  // on zoom change, keep the playhead (or cursor) fixed
-  if (prZoom!=prPrevZoom&&prPrevZoom>0.0f&&!(e->isPlaying()&&prFollow)) {
-    int aOrd=e->isPlaying()?playOrder:ord;
-    int aRow=e->isPlaying()?oldRow:cursor.y;
-    float rowW_old=ImMax(12.0f*(float)dpiScale*prPrevZoom,1.0f);
-    float rowW_new=ImMax(12.0f*(float)dpiScale*prZoom,1.0f);
-    float seekPxOld=pianoW+(float)aOrd*(float)patLen*rowW_old+(float)aRow*rowW_old;
-    float seekPxNew=pianoW+(float)aOrd*(float)patLen*rowW_new+(float)aRow*rowW_new;
-    prSyncScrollX=ImMax(seekPxNew-(seekPxOld-prSyncScrollX),0.0f);
+  // zoom around the mouse, or the cursor row if it is elsewhere
+  if (prZoom!=prPrevZoom&&prPrevZoom>0.0f&&!(isPlaying&&prFollow)) {
+    float rowOld=ImMax(12.0f*(float)dpiScale*prPrevZoom,1.0f);
+    float rowNew=ImMax(12.0f*(float)dpiScale*prZoom,1.0f);
+    float at=ImGui::GetMousePos().x-ImGui::GetCursorScreenPos().x-pianoW;
+    if (!mouseIn||at<0.0f) at=((float)ord*patLen+(float)cursor.y)*rowOld-prSyncScrollX;
+    prSyncScrollX=ImMax((prSyncScrollX+at)/rowOld*rowNew-at,0.0f);
   }
   prPrevZoom=prZoom;
-  if (prSnapTargetOrd>=0) {
-    prSyncScrollX=(float)prSnapTargetOrd*totalW;
-    prSnapTargetOrd=-1;
-  }
 
-  if (!e->isPlaying()||!prFollow) {
+  if (!isPlaying||!prFollow||prBusy) {
     if (prPanDX!=0.0f) {
       prSyncScrollX=ImMax(prSyncScrollX+prPanDX,0.0f);
     }
     float hDelta=ImGui::GetIO().MouseWheelH;
-    if (ImGui::GetIO().KeyShift&&!ImGui::GetIO().KeyCtrl) {
+    if (!mouseIn) hDelta=0.0f;
+    if (mouseIn&&ImGui::GetIO().KeyShift&&!ImGui::GetIO().KeyCtrl) {
       hDelta+=ImGui::GetIO().MouseWheel;
     }
     if (hDelta!=0.0f) {
@@ -1563,6 +1822,8 @@ void FurnaceGUI::drawPianoRoll() {
   }
   prPanDX=0.0f;
   prSyncScrollX=ImClamp(prSyncScrollX,0.0f,ImMax(allW-1.0f,0.0f));
+
+  drawPianoRollOverview(pianoW,noteAreaW,overviewH);
 
   ImGui::SetNextWindowContentSize(ImVec2(pianoW+allW,timelineH));
   if (ImGui::BeginChild("##prTL",ImVec2(noteAreaW,timelineH),false,
@@ -1621,28 +1882,21 @@ void FurnaceGUI::drawPianoRoll() {
     }
     dl->AddLine(ImVec2(twp.x,twp.y+timelineH-1),ImVec2(twp.x+noteAreaW,twp.y+timelineH-1),cKeyBrd);
     ImGui::SetCursorPos(ImVec2(0,0));
-    ImGui::InvisibleButton("##prSeek",ImVec2(pianoW+allW,timelineH));
+    ImGui::InvisibleButton("##prSeek",ImVec2(pianoW+allW,timelineH),ImGuiButtonFlags_MouseButtonLeft|ImGuiButtonFlags_MouseButtonRight);
     if (ImGui::IsItemHovered()||ImGui::IsItemActive()) {
       float lx=ImGui::GetMousePos().x-twp.x+tlSX;
       if (lx>=pianoW) {
         int absRow=(int)((lx-pianoW)/rowW);
         int seekOrd=ImClamp(absRow/patLen,0,ordersLen-1);
         int seekRow=ImClamp(absRow%patLen,0,patLen-1);
-        int absRowClamped=ImClamp(absRow,0,(int)(ordersLen*patLen)-1);
-        if (ImGui::GetIO().KeyShift) {
-          if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-            prLoopDragging=true;
-            prLoopDragStart=absRowClamped;
-            prLoopR0=absRowClamped; prLoopR1=absRowClamped;
-          }
-          if (prLoopDragging&&ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-            prLoopR0=ImMin(prLoopDragStart,absRowClamped);
-            prLoopR1=ImMax(prLoopDragStart,absRowClamped);
-          }
-        } else {
-          ImGui::SetTooltip("Ord %02X  Row %d",seekOrd,seekRow);
-          if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-            prLoopDragging=false;
+        if (prDrag==PR_NONE) {
+          ImGui::SetTooltip(_("Order %02X  row %d"),seekOrd,seekRow);
+          if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)||(ImGui::GetIO().KeyCtrl&&ImGui::IsMouseClicked(ImGuiMouseButton_Left))) {
+            prDrag=PR_TIME;
+            prDragButton=ImGui::IsMouseClicked(ImGuiMouseButton_Right)?ImGuiMouseButton_Right:ImGuiMouseButton_Left;
+            curOrder=prEditOrd=prSelOrd=ord=seekOrd;
+            prDragRow=seekRow;
+          } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             cursor.y=seekRow;
             curOrder=seekOrd;
             e->seekTo((unsigned char)seekOrd,seekRow);
@@ -1650,41 +1904,23 @@ void FurnaceGUI::drawPianoRoll() {
         }
       }
     }
-    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) prLoopDragging=false;
-    if (prLoopR0>=0&&prLoopR1>=0&&prLoopR0<=prLoopR1) {
-      float lx0=ox+pianoW+prLoopR0*rowW;
-      float lx1=ox+pianoW+(prLoopR1+1)*rowW;
-      lx0=ImMax(lx0,twp.x+pianoW); lx1=ImMin(lx1,twp.x+noteAreaW);
-      if (lx1>lx0) {
-        dl->AddRectFilled(ImVec2(lx0,twp.y),ImVec2(lx1,twp.y+timelineH),IM_COL32(255,200,50,55));
-        dl->AddRect(ImVec2(lx0,twp.y),ImVec2(lx1,twp.y+timelineH-1),IM_COL32(255,200,50,180),0.0f,0,1.5f);
-      }
-    }
-    if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)&&ImGui::IsItemHovered()&&!ImGui::GetIO().KeyShift) {
-      prLoopR0=-1; prLoopR1=-1;
+    if (prDrag==PR_TIME) {
+      int at=ImClamp((int)((ImGui::GetMousePos().x-ox-pianoW)/rowW)-prEditOrd*patLen,0,patLen-1);
+      int s=prSnapRows();
+      int r0=ImMin(prDragRow,at)/s*s, r1=ImMin((ImMax(prDragRow,at)/s+1)*s,patLen)-1;
+      prSel.clear();
+      prSelectArea(r0,r1,0,179);
+      float bx=ox+pianoW+(float)prEditOrd*totalW;
+      dl->AddRectFilled(ImVec2(bx+r0*rowW,twp.y),ImVec2(bx+(r1+1)*rowW,twp.y+timelineH),IM_COL32(255,120,90,110));
+      if (!ImGui::IsMouseDown(prDragButton)) prDrag=PR_NONE;
     }
   }
   ImGui::EndChild();
 
-  {
-    ImGui::InvisibleButton("##prTLSplit",ImVec2(noteAreaW,splitterH));
-    bool th=ImGui::IsItemHovered(), ta=ImGui::IsItemActive();
-    if (th||ta) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
-    if (ta) {
-      prTimelineH+=ImGui::GetIO().MouseDelta.y/(float)dpiScale;
-      prTimelineH=ImClamp(prTimelineH,14.0f,60.0f);
-    }
-    ImDrawList* tsdl=ImGui::GetWindowDrawList();
-    ImVec2 tsmin=ImGui::GetItemRectMin(), tsmax=ImGui::GetItemRectMax();
-    float tsmid=tsmin.y+(tsmax.y-tsmin.y)*0.5f;
-    tsdl->AddRectFilled(tsmin,tsmax,prColorMulAlpha(uiColors[GUI_COLOR_PIANO_ROLL_BG],ta?2.0f:1.6f));
-    tsdl->AddLine(ImVec2(tsmin.x+4,tsmid),ImVec2(tsmax.x-4,tsmid),cGridHi1,1.0f);
-  }
-
   ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize,0.0f);
   ImGui::SetNextWindowContentSize(ImVec2(pianoW+allW,totalH));
   bool gridOpen=ImGui::BeginChild("##prGrid",ImVec2(noteAreaW,noteAreaH),false,
-    ImGuiWindowFlags_HorizontalScrollbar);
+    ImGuiWindowFlags_HorizontalScrollbar|((ImGui::GetIO().KeyAlt||ImGui::GetIO().KeyCtrl||ImGui::GetIO().KeyShift)?ImGuiWindowFlags_NoScrollWithMouse:0));
 
   if (gridOpen) {
     if (settings.prFontScale!=1.0f) ImGui::SetWindowFontScale(settings.prFontScale);
@@ -1692,7 +1928,12 @@ void FurnaceGUI::drawPianoRoll() {
     if (!prScrollInit) {
       prScrollInit=true;
 
-      float c4Y=71.0f*noteH;
+      int lo=179, hi=0;
+      for (int r=0;r<patLen;r++) {
+        short nv=pat->newData[r][DIV_PAT_NOTE];
+        if (prIsNote(nv)) { lo=ImMin(lo,(int)nv); hi=ImMax(hi,(int)nv); }
+      }
+      float c4Y=((lo<=hi)?(179.5f-(float)(lo+hi)*0.5f):71.0f)*noteH;
       ImGui::SetScrollY(ImMax(c4Y-noteAreaH*0.5f,0.0f));
     }
     if (prPanDY!=0) {
@@ -1717,14 +1958,13 @@ void FurnaceGUI::drawPianoRoll() {
     ImVec2 fsz=ImGui::CalcTextSize("C-5");
     ImVec4 gv=uiColors[GUI_COLOR_PIANO_ROLL_GRID];
     ImU32 cGridFaint=IM_COL32((int)(gv.x*255),(int)(gv.y*255),(int)(gv.z*255),55);
-    int qstep=(prQuantize>1)?ImMax(patLen/prQuantize,1):0;
+    int snapStep=prSnapRows();
 
     for (int vi=0;vi<ordersLen;vi++) {
       float oBase=ox+pianoW+vi*totalW;
       if (oBase+totalW<vx0||oBase>vx1) continue;
       bool isCur=(vi==ord);
       float dimFactor=isCur?1.0f:0.7f;
-      int alphaScale=isCur?255:140;
 
       int viPatIdx=e->curSubSong->orders.ord[prChan][vi];
       DivPattern* viPat=e->curPat[prChan].getPattern(viPatIdx,isCur);
@@ -1745,15 +1985,17 @@ void FurnaceGUI::drawPianoRoll() {
           (dn%12==0)?cGridHi1:cGrid);
       }
 
+      for (int r=hiB;r<patLen;r+=hiB*2) {
+        dl->AddRectFilled(ImVec2(oBase+r*rowW,vy0),ImVec2(oBase+ImMin(r+hiB,patLen)*rowW,vy1),IM_COL32(255,255,255,7));
+      }
+
       for (int r=0;r<=patLen;r++) {
         float cx=oBase+r*rowW;
         if (cx<vx0-rowW||cx>vx1+rowW) continue;
         if (isCur) {
-          bool isQLine=(qstep>0&&r%qstep==0);
-          if (isQLine)       dl->AddLine(ImVec2(cx,oy),ImVec2(cx,oy+totalH),cGridHi2,1.5f);
-          else if (r%hiB==0) dl->AddLine(ImVec2(cx,oy),ImVec2(cx,oy+totalH),cGridHi2);
-          else if (r%hiA==0) dl->AddLine(ImVec2(cx,oy),ImVec2(cx,oy+totalH),cGridHi1);
-          else               dl->AddLine(ImVec2(cx,oy),ImVec2(cx,oy+totalH),cGridFaint);
+          if (r%hiB==0)           dl->AddLine(ImVec2(cx,oy),ImVec2(cx,oy+totalH),cGridHi2);
+          else if (r%hiA==0)      dl->AddLine(ImVec2(cx,oy),ImVec2(cx,oy+totalH),cGridHi1);
+          else if (r%snapStep==0) dl->AddLine(ImVec2(cx,oy),ImVec2(cx,oy+totalH),cGridFaint);
         } else {
           ImU32 gc=(r%hiB==0)?cGridHi2:(r%hiA==0)?cGridHi1:cGrid;
           ImU32 a=(gc>>24)&0xFF;
@@ -1790,106 +2032,68 @@ void FurnaceGUI::drawPianoRoll() {
         }
       }
 
-      if (isCur&&prPolyEnabled&&prChanEnd>prChan) {
-        for (int ch=prChan+1;ch<=prChanEnd;ch++) {
-          if (e->isChannelMuted(ch)) continue;
-          int cpIdx=e->curSubSong->orders.ord[ch][vi];
-          DivPattern* cp=e->curPat[ch].getPattern(cpIdx,false);
-          if (!cp) continue;
-          ImU32 cTop=prChanColor(ch,200);
-          ImU32 cBot=prChanColor(ch,130);
-          ImU32 cBdr=prChanColor(ch,80);
-          for (int r=0;r<patLen;r++) {
-            short nv=cp->newData[r][DIV_PAT_NOTE];
-            if (nv<0||nv>=NOTES||prIsSpecial(nv)) continue;
-            int dur=prInferDuration(cp,r,patLen);
-            float nx0=oBase+r*rowW+1;
-            float ny0=oy+(NOTES-1-nv)*noteH+1;
-            float nx1=oBase+(r+dur)*rowW-1;
-            float ny1=ny0+noteH-2;
-            if (nx1<vx0||nx0>vx1||ny1<vy0||ny0>vy1) continue;
-            dl->AddRectFilledMultiColor(ImVec2(nx0,ny0),ImVec2(nx1,ny1),cTop,cTop,cBot,cBot);
-            dl->AddRect(ImVec2(nx0,ny0),ImVec2(nx1,ny1),cBdr,1.5f);
-          }
-        }
-      }
+      for (int nc=prLastChan();nc>=prChan;nc--) {
+        viPat=e->curPat[nc].getPattern(e->curSubSong->orders.ord[nc][vi],isCur);
+        for (int r=0;r<patLen;r++) {
+          short nv=viPat->newData[r][DIV_PAT_NOTE];
+          if (nv==-1) continue;
+          float rx0=oBase+r*rowW;
+          float rx1=oBase+(r+1)*rowW;
 
-      for (int r=0;r<patLen;r++) {
-        short nv=viPat->newData[r][DIV_PAT_NOTE];
-        if (nv==-1) continue;
-        float rx0=oBase+r*rowW;
-        float rx1=oBase+(r+1)*rowW;
-
-        if (prIsSpecial(nv)) {
-          if (rx0<vx0-rowW||rx0>vx1) continue;
-          if (isCur) {
-            ImVec4 mc4=(nv==DIV_NOTE_OFF)?uiColors[GUI_COLOR_PIANO_ROLL_NOTE_OFF]:uiColors[GUI_COLOR_PIANO_ROLL_NOTE_REL];
-            ImU32 mc=ImGui::ColorConvertFloat4ToU32(mc4);
-            ImU32 mcFill=IM_COL32((int)(mc4.x*255),(int)(mc4.y*255),(int)(mc4.z*255),55);
-            dl->AddRectFilled(ImVec2(rx0+1,oy),ImVec2(ImMin(rx0+rowW*0.35f,rx1),oy+totalH),mcFill);
-            dl->AddLine(ImVec2(rx0,oy),ImVec2(rx0,oy+totalH),mc,2.0f);
-            const char* lbl=(nv==DIV_NOTE_OFF)?"OFF":(nv==DIV_NOTE_REL)?"===":"REL";
-            float lblY=ImMax(oy+2,vy0+2);
-            dl->AddText(ImVec2(rx0+2,lblY),mc,lbl);
-          }
-          continue;
-        }
-        if (nv<0||nv>=NOTES) continue;
-
-        int dur=prInferDuration(viPat,r,patLen);
-        float nx0=oBase+r*rowW+1;
-        float ny0=oy+(NOTES-1-nv)*noteH+1;
-        float nx1=oBase+(r+dur)*rowW-1;
-        float ny1=ny0+noteH-2;
-        if (nx1<vx0||nx0>vx1||ny1<vy0||ny0>vy1) continue;
-
-        bool inSel=isCur&&hasSel&&r>=selR0&&r<=selR1&&nv>=selN0&&nv<=selN1;
-        float bf=(0.65f+0.35f*((float)(nv/12)/14.0f))*(inSel?1.5f:1.0f);
-        int noteAlpha=isCur?255:alphaScale;
-        ImVec4 noteColor4=cNote4;
-        if (prColorByIns) {
-          short ins=viPat->newData[r][DIV_PAT_INS];
-          if (ins>=0) noteColor4=prInsColor4(ins);
-        }
-        ImU32 ncTop=isCur?prColorBrighter(noteColor4,bf*1.18f):prColorMulAlpha(noteColor4,bf*1.18f*(float)noteAlpha/255.0f);
-        ImU32 ncBot=isCur?prColorBrighter(noteColor4,bf*0.72f):prColorMulAlpha(noteColor4,bf*0.72f*(float)noteAlpha/255.0f);
-        dl->AddRectFilledMultiColor(ImVec2(nx0,ny0),ImVec2(nx1,ny1),ncTop,ncTop,ncBot,ncBot);
-        dl->AddRect(ImVec2(nx0,ny0),ImVec2(nx1,ny1),IM_COL32(255,255,255,inSel?90:(isCur?38:20)),1.5f);
-
-        if (isCur&&nx1-nx0>8) {
-          float hx=nx1-4*(float)dpiScale;
-          dl->AddRectFilled(ImVec2(hx,ny0),ImVec2(nx1,ny1),IM_COL32(255,255,255,55),1.0f);
-        }
-
-        if (ny1-ny0>fsz.y*0.5f) {
-          dl->PushClipRect(ImVec2(nx0,ny0),ImVec2(nx1,ny1),true);
-          float lw=nx1-nx0-6;
-          if (lw>4) {
-            char lbl[20];
-            if (isCur) {
-              short ins=viPat->newData[r][DIV_PAT_INS];
-              if (ins>=0) snprintf(lbl,sizeof(lbl),"%s i%02X",noteNames[nv],(unsigned)ins);
-              else        snprintf(lbl,sizeof(lbl),"%s",noteNames[nv]);
-            } else {
-              snprintf(lbl,sizeof(lbl),"%s",noteNames[nv]);
+          if (prIsSpecial(nv)) {
+            if (rx0<vx0-rowW||rx0>vx1) continue;
+            if (isCur&&nc==prChan) {
+              ImVec4 mc4=(nv==DIV_NOTE_OFF)?uiColors[GUI_COLOR_PIANO_ROLL_NOTE_OFF]:uiColors[GUI_COLOR_PIANO_ROLL_NOTE_REL];
+              ImU32 mc=ImGui::ColorConvertFloat4ToU32(mc4);
+              ImU32 mcFill=IM_COL32((int)(mc4.x*255),(int)(mc4.y*255),(int)(mc4.z*255),55);
+              // the end of a note shows by itself, unless it is a release
+              int ended=(r>0)?prNoteAt(viPat->newData,r-1):-1;
+              if (ended>=0&&nv==DIV_NOTE_OFF) continue;
+              const char* lbl=(nv==DIV_NOTE_OFF)?"OFF":(nv==DIV_NOTE_REL)?"===":"REL";
+              float my0=oy, my1=oy+totalH, lblY=ImMax(oy+2,vy0+2);
+              if (ended>=0) {
+                my0=lblY=oy+(NOTES-1-viPat->newData[ended][DIV_PAT_NOTE])*noteH;
+                my1=my0+noteH;
+              }
+              dl->AddRectFilled(ImVec2(rx0+1,my0),ImVec2(ImMin(rx0+rowW*0.35f,rx1),my1),mcFill);
+              dl->AddLine(ImVec2(rx0,my0),ImVec2(rx0,my1),mc,2.0f);
+              dl->AddText(ImVec2(rx0+2,lblY),mc,lbl);
             }
-            ImVec2 tsz=ImGui::CalcTextSize(lbl);
-            if (tsz.x>lw) { snprintf(lbl,sizeof(lbl),"%s",noteNames[nv]); tsz=ImGui::CalcTextSize(lbl); }
-            if (tsz.x<=lw) {
-              float ty=ny0+(ny1-ny0-tsz.y)*0.5f;
-              dl->AddText(ImVec2(nx0+3,ty),IM_COL32(255,255,255,isCur?210:100),lbl);
-            }
+            continue;
           }
-          dl->PopClipRect();
-        }
+          if (nv<0||nv>=NOTES) continue;
 
-        if (isCur&&prShowVolBars) {
-          short vol=viPat->newData[r][DIV_PAT_VOL];
-          if (vol>=0&&volMax>0) {
-            float vf=ImClamp((float)vol/(float)volMax,0.0f,1.0f);
-            float bh=ImMax((ny1-ny0)*0.18f,2.0f*(float)dpiScale);
-            float bw=(nx1-nx0)*vf;
-            dl->AddRectFilled(ImVec2(nx0,ny1-bh),ImVec2(nx0+bw,ny1),IM_COL32(255,255,255,120));
+          int dur=prInferDuration(viPat,r,patLen);
+          float nx0=oBase+r*rowW+1;
+          float ny0=oy+(NOTES-1-nv)*noteH+1;
+          float nx1=oBase+(r+dur)*rowW-1;
+          float ny1=ny0+noteH-2;
+          if (nx1<vx0||nx0>vx1||ny1<vy0||ny0>vy1) continue;
+
+          bool inSel=isCur&&prSel.count({nc,r})>0;
+          ImVec4 nc4=(nc==prChan)?uiColors[GUI_COLOR_PIANO_ROLL_NOTE]:ImGui::ColorConvertU32ToFloat4(prChanColor(nc,255));
+          if (prColorByIns&&viPat->newData[r][DIV_PAT_INS]>=0) nc4=prInsColor4(viPat->newData[r][DIV_PAT_INS]);
+          if (inSel) nc4=ImVec4(1.0f,0.52f,0.45f,1.0f);
+          if (!isCur) nc4.w*=0.5f;
+          float ro=ImMin(2.0f*(float)dpiScale,(ny1-ny0)*0.25f);
+          dl->AddRectFilled(ImVec2(nx0,ny0),ImVec2(nx1,ny1),ImGui::ColorConvertFloat4ToU32(nc4),ro);
+          dl->AddLine(ImVec2(nx0+ro,ny0),ImVec2(nx1-ro,ny0),IM_COL32(255,255,255,isCur?110:40));
+          dl->AddRect(ImVec2(nx0-0.5f,ny0-0.5f),ImVec2(nx1+0.5f,ny1+0.5f),IM_COL32(0,0,0,isCur?170:80),ro);
+
+          if (ny1-ny0>fsz.y*0.75f&&nx1-nx0>fsz.x+6.0f) {
+            bool dark=(nc4.x*0.3f+nc4.y*0.59f+nc4.z*0.11f)>0.5f;
+            int c=dark?20:255;
+            dl->AddText(ImVec2(nx0+3.0f*(float)dpiScale,ny0+(ny1-ny0-fsz.y)*0.5f),IM_COL32(c,c,c,isCur?230:120),noteNames[nv]);
+          }
+
+          if (isCur&&prShowVolBars) {
+            short vol=viPat->newData[r][DIV_PAT_VOL];
+            if (vol>=0&&volMax>0) {
+              float vf=ImClamp((float)vol/(float)volMax,0.0f,1.0f);
+              float bh=ImMax((ny1-ny0)*0.18f,2.0f*(float)dpiScale);
+              float bw=(nx1-nx0)*vf;
+              dl->AddRectFilled(ImVec2(nx0,ny1-bh),ImVec2(nx0+bw,ny1),IM_COL32(255,255,255,120));
+            }
           }
         }
       }
@@ -1917,26 +2121,6 @@ void FurnaceGUI::drawPianoRoll() {
       }
     }
 
-    if (prDragging&&!prDragBuf.empty()) {
-      float curBase=ox+pianoW+(float)ord*totalW;
-      for (PrDragNote& dn:prDragBuf) {
-        int nr=ImClamp(dn.row+prDragDeltaR,0,patLen-1);
-        int nn=ImClamp((int)dn.note+prDragDeltaN,0,NOTES-1);
-        int nEnd=ImClamp(dn.endRow+prDragDeltaR,0,patLen);
-        float gx0=curBase+nr*rowW+1;
-        float gx1=curBase+ImMin(nEnd,nr+1)*rowW-1;
-        if (dn.endRow>dn.row) gx1=curBase+ImClamp(dn.endRow+prDragDeltaR,nr+1,patLen)*rowW-1;
-        float gy0=oy+(NOTES-1-nn)*noteH+1;
-        float gy1=gy0+noteH-2;
-        if (gx1<vx0||gx0>vx1||gy1<vy0||gy0>vy1) continue;
-        // green ghost = duplicating (Ctrl), yellow ghost = moving
-        ImU32 ghOutline=prDragHasCopy?IM_COL32(90,230,120,210):IM_COL32(255,220,60,200);
-        ImU32 ghFill   =prDragHasCopy?IM_COL32(90,230,120,55) :IM_COL32(255,220,60,55);
-        dl->AddRect(ImVec2(gx0,gy0),ImVec2(gx1,gy1),ghOutline,1.5f);
-        dl->AddRectFilled(ImVec2(gx0,gy0),ImVec2(gx1,gy1),ghFill);
-      }
-    }
-
     if (e->isPlaying()) {
       float phx=ox+pianoW+(float)playOrder*totalW+oldRow*rowW;
       dl->AddLine(ImVec2(phx,oy),ImVec2(phx,oy+totalH),cHead,2.0f);
@@ -1944,14 +2128,6 @@ void FurnaceGUI::drawPianoRoll() {
     {
       float cx=ox+pianoW+(float)ord*totalW+cursor.y*rowW;
       dl->AddLine(ImVec2(cx,oy),ImVec2(cx,oy+totalH),IM_COL32(255,255,100,70),1.0f);
-    }
-
-    if (hasSel) {
-      float curBase=ox+pianoW+(float)ord*totalW;
-      float sx0=curBase+selR0*rowW,   sx1=curBase+(selR1+1)*rowW;
-      float sy0=oy+(NOTES-1-selN1)*noteH,sy1=oy+(NOTES-selN0)*noteH;
-      dl->AddRectFilled(ImVec2(sx0,sy0),ImVec2(sx1,sy1),cSel);
-      dl->AddRect(ImVec2(sx0,sy0),ImVec2(sx1,sy1),IM_COL32(255,255,255,180));
     }
 
     float pkx=wp.x;
@@ -1968,7 +2144,7 @@ void FurnaceGUI::drawPianoRoll() {
       if (PR_BLACK_KEY[dn%12]) continue;
       float ry0=oy+n*noteH,ry1=ry0+noteH;
       if (ry1<vy0||ry0>vy1) continue;
-      bool held=(prPianoHeld==dn);
+      bool held=(prPreviewNote==dn);
       bool scKey=(prScaleType>0&&prScaleHasNote(dn%12));
       ImU32 keyCol=held?IM_COL32(180,210,255,255):scKey?IM_COL32(210,230,255,255):cKeyW;
       dl->AddRectFilled(ImVec2(pkx,ry0),ImVec2(pkx+pianoW,ry1),keyCol);
@@ -1995,7 +2171,7 @@ void FurnaceGUI::drawPianoRoll() {
       if (!PR_BLACK_KEY[dn%12]) continue;
       float ry0=oy+n*noteH,ry1=ry0+noteH;
       if (ry1<vy0||ry0>vy1) continue;
-      bool held=(prPianoHeld==dn);
+      bool held=(prPreviewNote==dn);
       bool scKeyB=(prScaleType>0&&prScaleHasNote(dn%12));
       ImU32 keyColB=held?IM_COL32(60,100,180,255):scKeyB?IM_COL32(40,90,160,255):cKeyB;
       dl->AddRectFilled(ImVec2(pkx,ry0),ImVec2(pkx+bkw,ry1),keyColB);
@@ -2015,615 +2191,14 @@ void FurnaceGUI::drawPianoRoll() {
     dl->AddLine(ImVec2(pkx+pianoW,oy),ImVec2(pkx+pianoW,oy+totalH),cKeyBrd,1.5f);
 
     ImGui::SetCursorPos(ImVec2(0,0));
-    ImGui::InvisibleButton("##prInteract",ImVec2(pianoW+allW,totalH));
-    bool hov=ImGui::IsItemHovered();
-    bool midHeld=ImGui::IsMouseDown(ImGuiMouseButton_Middle);
-
-    if (hov) {
-      ImVec2 mp=ImGui::GetMousePos();
-      float lx=mp.x-wp.x+curScrollX;
-      float ly=mp.y-wp.y+scrollY;
-      bool inPiano=(mp.x-wp.x<pianoW);
-      int absRow=(!inPiano)?(int)((lx-pianoW)/rowW):-1;
-      int clickOrd=(absRow>=0)?ImClamp(absRow/patLen,0,ordersLen-1):ord;
-      int mrow=(absRow>=0)?(absRow-clickOrd*patLen):-1;
-      int mnote=ImClamp(NOTES-1-(int)(ly/noteH),0,NOTES-1);
-
-      if (clickOrd!=ord&&!prPainting&&!prErasing&&!prResizing&&!prDragging&&!prDragMaybe&&!prSelecting) {
-        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)||ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
-          curOrder=clickOrd;
-          ord=clickOrd;
-          patIdx=e->curSubSong->orders.ord[prChan][ord];
-          pat=e->curPat[prChan].getPattern(patIdx,true);
-        }
-      }
-
-      if (prQuantize>1&&mrow>=0) {
-        int qstep2=ImMax(patLen/prQuantize,1);
-        mrow=(mrow/qstep2)*qstep2;
-        mrow=ImClamp(mrow,0,patLen-1);
-      } else if (mrow>=0) {
-        mrow=ImClamp(mrow,0,patLen-1);
-      }
-
-      if (midHeld&&!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-        ImVec2 delta=ImGui::GetIO().MouseDelta;
-        prPanDX-=delta.x;
-        prPanDY-=delta.y;
-        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-      }
-
-      if (inPiano&&mnote>=0&&mnote<NOTES) {
-        if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-          int snappedPiano=prSnapScale(mnote);
-          if (prPianoHeld!=snappedPiano) {
-            if (prPianoHeld>=0) e->noteOff(prChan);
-            e->noteOn(prChan,curIns>=0?curIns:(prevIns>=0?prevIns:0),snappedPiano);
-            prPianoHeld=snappedPiano;
-          }
-        }
-        bool blkKey=PR_BLACK_KEY[mnote%12];
-        float ry0=oy+(NOTES-1-mnote)*noteH;
-        float kw=blkKey?(pianoW*0.62f):pianoW;
-        dl->AddRectFilled(ImVec2(pkx,ry0),ImVec2(pkx+kw,ry0+noteH),
-          IM_COL32(180,210,255,blkKey?120:80));
-      }
-      if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)&&prPianoHeld>=0&&inPiano) {
-        e->noteOff(prChan); prPianoHeld=-1;
-      }
-
-      if (prNoteTooltip&&!inPiano&&mrow>=0&&mrow<patLen) {
-        int hNoteRow=-1;
-        short hNv=-1;
-        short hNv2=pat->newData[mrow][DIV_PAT_NOTE];
-        if (hNv2>=0&&hNv2<NOTES&&!prIsSpecial(hNv2)) {
-          hNoteRow=mrow; hNv=hNv2;
-        } else {
-          for (int rr=mrow-1;rr>=0&&rr>=mrow-512;rr--) {
-            short sv=pat->newData[rr][DIV_PAT_NOTE];
-            if (sv==-1) continue;
-            if (sv>=0&&sv<NOTES&&!prIsSpecial(sv)) {
-              int dur=prInferDuration(pat,rr,patLen);
-              if (mrow<rr+dur&&mnote==sv) { hNoteRow=rr; hNv=sv; }
-            }
-            break;
-          }
-        }
-        if (hNv>=0&&hNoteRow>=0) {
-          int hDur=prInferDuration(pat,hNoteRow,patLen);
-          short hIns=pat->newData[hNoteRow][DIV_PAT_INS];
-          short hVol=pat->newData[hNoteRow][DIV_PAT_VOL];
-          float nx0=ox+pianoW+(float)ord*totalW+hNoteRow*rowW+1;
-          float nx1=ox+pianoW+(float)ord*totalW+(hNoteRow+hDur)*rowW-1;
-          float ny0=oy+(NOTES-1-hNv)*noteH+1;
-          float ny1=ny0+noteH-2;
-          if (mp.x>=nx0&&mp.x<=nx1&&mp.y>=ny0&&mp.y<=ny1) {
-            String insStr="";
-            if (hIns>=0&&hIns<(int)e->song.ins.size()) {
-              insStr=fmt::sprintf("  ins:%.2X: %s",hIns,e->song.ins[hIns]->name.c_str());
-            } else if (hIns>=0) {
-              insStr=fmt::sprintf("  ins:%.2X",hIns);
-            }
-            String volStr="";
-            if (hVol>=0) volStr=fmt::sprintf("  vol:%d",hVol);
-            ImGui::SetTooltip("%s  len:%d%s%s",noteNames[hNv],hDur,insStr.c_str(),volStr.c_str());
-          }
-        }
-      }
-      if (!inPiano&&mrow>=0&&mrow<patLen) {
-        bool nearEdge=false;
-        if (!prSelecting&&!prPainting&&!prErasing&&!prResizing) {
-
-          bool allowResize=(prMode!=0)||(!(hasSel&&mrow>=selR0&&mrow<=selR1&&mnote>=selN0&&mnote<=selN1));
-          if (allowResize) {
-            short ev=pat->newData[mrow][DIV_PAT_NOTE];
-            if (ev==mnote&&!prIsSpecial(ev)) {
-              float nr=ox+pianoW+(mrow+1)*rowW-1;
-              if (mp.x>=nr-5*(float)dpiScale) { nearEdge=true; prResizeRow=mrow; }
-            }
-            if (!nearEdge) {
-              for (int rr=mrow-1;rr>=0&&rr>=mrow-128;rr--) {
-                short sv=pat->newData[rr][DIV_PAT_NOTE];
-                if (sv==-1) continue;
-                if (sv==mnote&&!prIsSpecial(sv)) {
-                  int dur=prInferDuration(pat,rr,patLen);
-                  if (mrow==rr+dur-1) {
-                    float nr=ox+pianoW+(rr+dur)*rowW-1;
-                    if (mp.x>=nr-5*(float)dpiScale) { nearEdge=true; prResizeRow=rr; }
-                  }
-                }
-                break;
-              }
-            }
-          }
-        }
-        if (nearEdge||prResizing) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-
-        // Ctrl+drag starts a box select from anywhere (like Shift), except over
-        // the current selection, where Ctrl still means duplicate-on-drag
-        bool onSel=(hasSel&&mrow>=selR0&&mrow<=selR1&&mnote>=selN0&&mnote<=selN1);
-        bool ctrlSelect=(ImGui::GetIO().KeyCtrl&&!onSel);
-        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-          if (nearEdge&&edit&&!ctrlSelect) {
-            prResizing=true;
-            prepareUndo(GUI_UNDO_PATTERN_EDIT); prNoteUndoOpen=true;
-          } else if (ImGui::GetIO().KeyShift||ctrlSelect||!edit) {
-            // edit mode off: left-click only selects, never places/moves notes
-            prSelecting=true; prFxSelR0=prFxSelR1=-1;
-            prDragSelStartR=mrow; prDragSelStartN=prSnapScale(mnote);
-            prSelR0=prSelR1=mrow; prSelN0=prSelN1=prDragSelStartN;
-            prSelRow0=mrow; prSelRow1=mrow;
-          } else if (prMode==1) {
-            short existNote=pat->newData[mrow][DIV_PAT_NOTE];
-            int existNoteRow1=mrow;
-            if (!(existNote>=0&&existNote<NOTES&&!prIsSpecial(existNote))) {
-              for (int rr=mrow-1;rr>=0&&rr>=mrow-512;rr--) {
-                short sv=pat->newData[rr][DIV_PAT_NOTE];
-                if (sv==-1) continue;
-                if (sv>=0&&sv<NOTES&&!prIsSpecial(sv)) {
-                  int dur=prInferDuration(pat,rr,patLen);
-                  if (mrow<rr+dur) { existNote=sv; existNoteRow1=rr; }
-                }
-                break;
-              }
-            }
-            bool onNote=(existNote>=0&&existNote<NOTES&&!prIsSpecial(existNote)&&mnote==existNote);
-            bool alreadySel=hasSel&&existNoteRow1==selR0&&existNote==selN0&&selN0==selN1;
-            if (onNote&&alreadySel) {
-              prDragMaybe=true;
-              prDragStartR=existNoteRow1; prDragStartN=existNote;
-              prDragDeltaR=0; prDragDeltaN=0;
-              prDragMouseStart=mp;
-              prepareUndo(GUI_UNDO_PATTERN_EDIT); prNoteUndoOpen=true;
-            } else if (onNote) {
-              int dur=prInferDuration(pat,existNoteRow1,patLen);
-              prSelRow0=existNoteRow1; prSelRow1=ImMin(existNoteRow1+dur-1,patLen-1);
-              prSelN0=existNote; prSelN1=existNote;
-              prSelR0=existNoteRow1; prSelR1=prSelRow1;
-              prLastNote=existNote;
-            } else {
-              prSelecting=true; prFxSelR0=prFxSelR1=-1;
-              prDragSelStartR=mrow; prDragSelStartN=prSnapScale(mnote);
-              prSelR0=prSelR1=mrow; prSelN0=prSelN1=prDragSelStartN;
-              prSelRow0=-1; prSelRow1=-1;
-            }
-          } else {
-            short existNote=pat->newData[mrow][DIV_PAT_NOTE];
-            DivPattern* existPat=pat;
-            int existNoteRow=mrow;
-            if (prPolyEnabled&&prChanEnd>prChan&&!(existNote>=0&&existNote<NOTES&&!prIsSpecial(existNote))) {
-              for (int tc=prChan+1;tc<=prChanEnd;tc++) {
-                int tpIdx=e->curSubSong->orders.ord[tc][ord];
-                DivPattern* tp=e->curPat[tc].getPattern(tpIdx,false);
-                if (tp) {
-                  short tn=tp->newData[mrow][DIV_PAT_NOTE];
-                  if (tn>=0&&tn<NOTES&&!prIsSpecial(tn)) { existNote=tn; existPat=tp; break; }
-                }
-              }
-            }
-            if (!(existNote>=0&&existNote<NOTES&&!prIsSpecial(existNote))) {
-              for (int rr=mrow-1;rr>=0&&rr>=mrow-512;rr--) {
-                short sv=existPat->newData[rr][DIV_PAT_NOTE];
-                if (sv==-1) continue;
-                if (sv>=0&&sv<NOTES&&!prIsSpecial(sv)) {
-                  int dur=prInferDuration(existPat,rr,patLen);
-                  if (mrow<rr+dur) { existNote=sv; existNoteRow=rr; }
-                }
-                break;
-              }
-            }
-            bool onNote=(existNote>=0&&existNote<NOTES&&!prIsSpecial(existNote));
-            bool clickedOnNotePitch=(onNote&&mnote==existNote);
-            if (onNote&&prMode==0&&!clickedOnNotePitch) {
-
-              if (hasSel) { prSelRow0=prSelRow1=-1; prSelN0=prSelN1=-1; }
-              prPainting=true; prErasing=false;
-              prPaintNote=prSnapScale(mnote);
-              int insToUse=(curIns>=0)?curIns:(prevIns>=0?prevIns:-1);
-              if (prPreviewTimer>0&&prPreviewChan>=0) e->noteOff(prPreviewChan);
-              e->noteOn(prChan,insToUse>=0?insToUse:0,prPaintNote);
-              prPreviewTimer=15; prPreviewChan=prChan;
-              prepareUndo(GUI_UNDO_PATTERN_EDIT); prNoteUndoOpen=true;
-            } else if (onNote) {
-              prPaintLen=prInferDuration(existPat,existNoteRow,patLen);
-              prLastNote=existNote;
-              if (prMode==0) {
-                int dur=prInferDuration(existPat,existNoteRow,patLen);
-                prSelRow0=existNoteRow; prSelRow1=ImMin(existNoteRow+dur-1,patLen-1);
-                prSelN0=existNote; prSelN1=existNote;
-                prDragMaybe=true;
-                prDragStartR=existNoteRow; prDragStartN=existNote;
-                prDragDeltaR=0; prDragDeltaN=0;
-                prDragMouseStart=mp;
-                int insToUse=(curIns>=0)?curIns:(prevIns>=0?prevIns:-1);
-                if (prPreviewTimer>0&&prPreviewChan>=0) e->noteOff(prPreviewChan);
-                e->noteOn(prChan,insToUse>=0?insToUse:0,existNote);
-                prPreviewTimer=15; prPreviewChan=prChan;
-                prepareUndo(GUI_UNDO_PATTERN_EDIT); prNoteUndoOpen=true;
-              } else {
-
-                prPainting=true; prErasing=false;
-                prSelRow0=prSelRow1=-1; prSelN0=prSelN1=-1;
-                prPaintNote=existNote;
-                prepareUndo(GUI_UNDO_PATTERN_EDIT); prNoteUndoOpen=true;
-              }
-            } else {
-
-              if (hasSel) { prSelRow0=prSelRow1=-1; prSelN0=prSelN1=-1; }
-              if (prMode==0&&!(prPolyEnabled&&prChanEnd>prChan)) {
-                // place a note of the default length; drag resizes it
-                int drawNote=prSnapScale(mnote);
-                int len=ImClamp(prPaintLen,1,ImMax(patLen-mrow,1));
-                pat->newData[mrow][DIV_PAT_NOTE]=(short)drawNote;
-                int insToUse=(curIns>=0)?curIns:(prevIns>=0?prevIns:-1);
-                if (pat->newData[mrow][DIV_PAT_INS]==-1&&insToUse>=0)
-                  pat->newData[mrow][DIV_PAT_INS]=(short)insToUse;
-                if (pat->newData[mrow][DIV_PAT_VOL]==-1)
-                  pat->newData[mrow][DIV_PAT_VOL]=(short)volMax;
-                for (int rr=mrow+1;rr<mrow+len&&rr<patLen;rr++)
-                  if (pat->newData[rr][DIV_PAT_NOTE]==DIV_NOTE_OFF) pat->newData[rr][DIV_PAT_NOTE]=-1;
-                int noteEnd=mrow+len;
-                if (noteEnd<patLen&&(pat->newData[noteEnd][DIV_PAT_NOTE]==-1||pat->newData[noteEnd][DIV_PAT_NOTE]==DIV_NOTE_OFF))
-                  pat->newData[noteEnd][DIV_PAT_NOTE]=DIV_NOTE_OFF;
-                prDrawSizing=true; prDrawRow=mrow; prDrawDragged=false;
-                prLastNote=drawNote; prPaintNote=drawNote;
-                if (prPreviewTimer>0&&prPreviewChan>=0) e->noteOff(prPreviewChan);
-                e->noteOn(prChan,insToUse>=0?insToUse:0,drawNote);
-                prPreviewTimer=15; prPreviewChan=prChan;
-                MARK_MODIFIED;
-                prepareUndo(GUI_UNDO_PATTERN_EDIT); prNoteUndoOpen=true;
-              } else {
-                prPainting=true; prErasing=false;
-                if (prMode==0) {
-                  prPaintNote=prSnapScale(mnote);
-                  {
-                    int insToUse=(curIns>=0)?curIns:(prevIns>=0?prevIns:-1);
-                    if (prPreviewTimer>0&&prPreviewChan>=0) e->noteOff(prPreviewChan);
-                    e->noteOn(prChan,insToUse>=0?insToUse:0,prPaintNote);
-                    prPreviewTimer=15; prPreviewChan=prChan;
-                  }
-                } else {
-                  int defNote=prSnapScale(mnote);
-                  if (ord>0) {
-                    int prevPatIdx=e->curSubSong->orders.ord[prChan][ord-1];
-                    DivPattern* prevPat=e->curPat[prChan].getPattern(prevPatIdx,false);
-                    if (prevPat) {
-                      for (int rr=mrow;rr>=0;rr--) {
-                        short pn=prevPat->newData[rr][DIV_PAT_NOTE];
-                        if (pn>=0&&pn<NOTES&&!prIsSpecial(pn)) { defNote=pn; break; }
-                      }
-                    }
-                  }
-                  if (defNote==prSnapScale(mnote)&&prLastNote>=0&&prLastNote<NOTES) defNote=prLastNote;
-                  prPaintNote=defNote;
-                }
-                prepareUndo(GUI_UNDO_PATTERN_EDIT); prNoteUndoOpen=true;
-              }
-            }
-          }
-        }
-        if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)&&!prPainting&&!prResizing&&!prDragging&&!prDragMaybe&&!prDrawSizing) {
-          // right-click a note to delete it; empty space opens the menu
-          bool noteUnder=false;
-          short rcv=pat->newData[mrow][DIV_PAT_NOTE];
-          if (rcv>=0&&rcv<NOTES&&!prIsSpecial(rcv)) {
-            noteUnder=true;
-          } else {
-            for (int rr=mrow-1;rr>=0&&rr>=mrow-512;rr--) {
-              short sv=pat->newData[rr][DIV_PAT_NOTE];
-              if (sv==-1) continue;
-              if (sv>=0&&sv<NOTES&&!prIsSpecial(sv)&&mrow<rr+prInferDuration(pat,rr,patLen)) noteUnder=true;
-              break;
-            }
-          }
-          if (edit&&(noteUnder||ImGui::GetIO().KeyShift)) {
-            prErasing=true; prepareUndo(GUI_UNDO_PATTERN_EDIT);
-          } else {
-            prCtxRow=mrow; prCtxNote=mnote;
-            ImGui::OpenPopup("##prCtx");
-          }
-        }
-
-        if (prDragMaybe&&ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-          float ddx=mp.x-prDragMouseStart.x, ddy=mp.y-prDragMouseStart.y;
-          if (ddx*ddx+ddy*ddy>81.0f*(float)dpiScale*(float)dpiScale) {
-            prDragMaybe=false; prDragging=true;
-            // Ctrl at drag start = duplicate instead of move
-            prDragHasCopy=ImGui::GetIO().KeyCtrl;
-            prDragBuf.clear();
-            if (hasSel) {
-              int chFirst=prChan, chLast=(prPolyEnabled?prChanEnd:prChan);
-              for (int ch=chFirst;ch<=chLast;ch++) {
-                int cpIdx=e->curSubSong->orders.ord[ch][ord];
-                DivPattern* cp=e->curPat[ch].getPattern(cpIdx,true);
-                if (!cp) continue;
-                for (int r=selR0;r<=selR1;r++) {
-                  short nv=cp->newData[r][DIV_PAT_NOTE];
-                  if (nv<0||nv>=NOTES||prIsSpecial(nv)) continue;
-                  if (nv<selN0||nv>selN1) continue;
-                  int dur=prInferDuration(cp,r,patLen);
-                  prDragBuf.push_back({r,r+dur,ch,nv,cp->newData[r][DIV_PAT_INS],cp->newData[r][DIV_PAT_VOL]});
-                }
-              }
-            } else {
-              int srcCh=prChan;
-              DivPattern* srcPat=pat;
-              if (prPolyEnabled&&prChanEnd>prChan) {
-                for (int tc=prChan;tc<=prChanEnd;tc++) {
-                  int tpIdx=e->curSubSong->orders.ord[tc][ord];
-                  DivPattern* tp=e->curPat[tc].getPattern(tpIdx,false);
-                  if (tp&&tp->newData[prDragStartR][DIV_PAT_NOTE]==prDragStartN) { srcCh=tc; srcPat=tp; break; }
-                }
-              }
-              int dur=prInferDuration(srcPat,prDragStartR,patLen);
-              prDragBuf.push_back({prDragStartR,prDragStartR+dur,srcCh,(short)prDragStartN,
-                srcPat->newData[prDragStartR][DIV_PAT_INS],srcPat->newData[prDragStartR][DIV_PAT_VOL]});
-            }
-          }
-        }
-
-
-        if (prDragging&&ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-          prDragDeltaR=mrow-prDragStartR;
-          prDragDeltaN=mnote-prDragStartN;
-          if (!prDragBuf.empty()) {
-            int previewNote=prSnapScale(ImClamp((int)prDragBuf[0].note+prDragDeltaN,0,NOTES-1));
-            if (previewNote!=prPaintHeld) {
-              int insToUse=(curIns>=0)?curIns:(prevIns>=0?prevIns:-1);
-              if (prPaintHeld>=0) e->noteOff(prChan);
-              e->noteOn(prChan,insToUse>=0?insToUse:0,previewNote);
-              prPaintHeld=previewNote;
-            }
-            float oBase=ox+pianoW+(float)ord*totalW;
-            for (PrDragNote& dn:prDragBuf) {
-              int nr=ImClamp(dn.row+prDragDeltaR,0,patLen-1);
-              int nn=prSnapScale(ImClamp((int)dn.note+prDragDeltaN,0,NOTES-1));
-              int nEnd=ImClamp(dn.endRow+prDragDeltaR,0,patLen);
-              float gx0=oBase+nr*rowW+1;
-              float gy0=oy+(NOTES-1-nn)*noteH+1;
-              float gx1=oBase+nEnd*rowW-1;
-              float gy1=gy0+noteH-2;
-              dl->AddRectFilled(ImVec2(gx0,gy0),ImVec2(gx1,gy1),IM_COL32(255,255,255,55));
-              dl->AddRect(ImVec2(gx0,gy0),ImVec2(gx1,gy1),IM_COL32(255,255,255,160),0.0f,0,1.5f);
-            }
-          }
-        }
-
-        if (prPainting&&ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-          int pn=prSnapScale(mnote);
-          int insToUse=(curIns>=0)?curIns:(prevIns>=0?prevIns:-1);
-          int paintCh=prChan;
-          if (prPolyEnabled&&prChanEnd>prChan) {
-
-            for (int tc=prChan;tc<=prChanEnd;tc++) {
-              int tpIdx=e->curSubSong->orders.ord[tc][ord];
-              DivPattern* tp=e->curPat[tc].getPattern(tpIdx,true);
-              if (tp&&tp->newData[mrow][DIV_PAT_NOTE]==-1) { paintCh=tc; break; }
-            }
-            prPaintChan=paintCh;
-          }
-          int ppIdx=e->curSubSong->orders.ord[paintCh][ord];
-          DivPattern* pp=e->curPat[paintCh].getPattern(ppIdx,true);
-          if (pp) {
-            pp->newData[mrow][DIV_PAT_NOTE]=(short)pn;
-            prLastNote=pn;
-            if (pp->newData[mrow][DIV_PAT_INS]==-1&&insToUse>=0)
-              pp->newData[mrow][DIV_PAT_INS]=(short)insToUse;
-            if (pp->newData[mrow][DIV_PAT_VOL]==-1)
-              pp->newData[mrow][DIV_PAT_VOL]=(short)volMax;
-            {
-              int noteEnd=mrow+prPaintLen;
-              for (int rr=mrow+1;rr<noteEnd&&rr<patLen;rr++)
-                if (pp->newData[rr][DIV_PAT_NOTE]==DIV_NOTE_OFF)
-                  pp->newData[rr][DIV_PAT_NOTE]=-1;
-              if (noteEnd<patLen&&(pp->newData[noteEnd][DIV_PAT_NOTE]==-1||pp->newData[noteEnd][DIV_PAT_NOTE]==DIV_NOTE_OFF))
-                pp->newData[noteEnd][DIV_PAT_NOTE]=DIV_NOTE_OFF;
-            }
-            if (prPolyEnabled&&prChanEnd>prChan) {
-              for (int tc=prChan;tc<=prChanEnd;tc++) {
-                if (tc==paintCh) continue;
-                int tpIdx2=e->curSubSong->orders.ord[tc][ord];
-                DivPattern* tp2=e->curPat[tc].getPattern(tpIdx2,true);
-                if (!tp2) continue;
-                if (pp->newData[mrow][DIV_PAT_VOL]>=0)
-                  tp2->newData[mrow][DIV_PAT_VOL]=pp->newData[mrow][DIV_PAT_VOL];
-                for (int ei=0;ei<effectCols;ei++) {
-                  tp2->newData[mrow][DIV_PAT_FX(ei)]=pp->newData[mrow][DIV_PAT_FX(ei)];
-                  tp2->newData[mrow][DIV_PAT_FXVAL(ei)]=pp->newData[mrow][DIV_PAT_FXVAL(ei)];
-                }
-              }
-            }
-          }
-          if (pn!=prPaintHeld) {
-            if (prPaintHeld>=0) e->noteOff(paintCh);
-            e->noteOn(paintCh,insToUse>=0?insToUse:0,pn);
-            prPaintHeld=pn;
-          }
-          MARK_MODIFIED;
-        }
-
-        if (prResizing&&ImGui::IsMouseDown(ImGuiMouseButton_Left)&&prResizeRow>=0) {
-          int oldEnd=prResizeRow+1;
-          for (int rr=prResizeRow+1;rr<patLen;rr++) {
-            short sv=pat->newData[rr][DIV_PAT_NOTE];
-            if (sv==DIV_NOTE_OFF) { oldEnd=rr; break; }
-            if (sv!=-1) { oldEnd=rr; break; }
-            oldEnd=rr+1;
-          }
-          int newEnd=ImMax(mrow+1,prResizeRow+1);
-          int clearTo=ImMax(oldEnd,newEnd);
-          for (int rr=prResizeRow+1;rr<=clearTo&&rr<patLen;rr++) {
-            short sv=pat->newData[rr][DIV_PAT_NOTE];
-            if (sv==-1||sv==DIV_NOTE_OFF) pat->newData[rr][DIV_PAT_NOTE]=-1;
-            else if (rr>newEnd) break;
-          }
-          if (newEnd<patLen) {
-            short sv=pat->newData[newEnd][DIV_PAT_NOTE];
-            if (sv==-1||sv==DIV_NOTE_OFF) pat->newData[newEnd][DIV_PAT_NOTE]=DIV_NOTE_OFF;
-          }
-          prPaintLen=newEnd-prResizeRow;
-          MARK_MODIFIED;
-        }
-
-        if (prDrawSizing&&ImGui::IsMouseDown(ImGuiMouseButton_Left)&&prDrawRow>=0) {
-          // dragging sets the note length; a plain click keeps the default
-          if (mrow!=prDrawRow) prDrawDragged=true;
-          if (prDrawDragged) {
-            int newEnd=ImClamp(ImMax(mrow,prDrawRow)+1,prDrawRow+1,patLen);
-            int oldEnd=prDrawRow+1;
-            for (int rr=prDrawRow+1;rr<patLen;rr++) {
-              short sv=pat->newData[rr][DIV_PAT_NOTE];
-              if (sv==DIV_NOTE_OFF) { oldEnd=rr; break; }
-              if (sv!=-1) { oldEnd=rr; break; }
-              oldEnd=rr+1;
-            }
-            int clearTo=ImMax(oldEnd,newEnd);
-            for (int rr=prDrawRow+1;rr<=clearTo&&rr<patLen;rr++) {
-              short sv=pat->newData[rr][DIV_PAT_NOTE];
-              if (sv==-1||sv==DIV_NOTE_OFF) pat->newData[rr][DIV_PAT_NOTE]=-1;
-              else if (rr>newEnd) break;
-            }
-            if (newEnd<patLen) {
-              short sv=pat->newData[newEnd][DIV_PAT_NOTE];
-              if (sv==-1||sv==DIV_NOTE_OFF) pat->newData[newEnd][DIV_PAT_NOTE]=DIV_NOTE_OFF;
-            }
-            prPaintLen=newEnd-prDrawRow;
-            MARK_MODIFIED;
-          }
-        }
-
-        if (prSelecting&&ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-          int snappedSel=prSnapScale(mnote);
-          prSelR1=mrow; prSelN1=snappedSel;
-          if (prDragSelStartR>=0) {
-            prSelRow0=ImMin(prDragSelStartR,mrow);
-            prSelRow1=ImMax(prDragSelStartR,mrow);
-            prSelN0=ImMin(prDragSelStartN,snappedSel);
-            prSelN1=ImMax(prDragSelStartN,snappedSel);
-          }
-        }
-
-        float hcx=ox+pianoW+mrow*rowW;
-        float hcy=oy+(NOTES-1-prSnapScale(mnote))*noteH;
-        dl->AddRectFilled(ImVec2(hcx,hcy),ImVec2(hcx+rowW,hcy+noteH),IM_COL32(255,255,255,28));
-
-        if (prErasing&&ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
-          short noteHere=pat->newData[mrow][DIV_PAT_NOTE];
-          int eraseRow=mrow;
-          if (!(noteHere>=0&&noteHere<NOTES&&!prIsSpecial(noteHere))) {
-            for (int rr=mrow-1;rr>=0&&rr>=mrow-512;rr--) {
-              short sv=pat->newData[rr][DIV_PAT_NOTE];
-              if (sv==-1) continue;
-              if (sv>=0&&sv<NOTES&&!prIsSpecial(sv)) {
-                int dur=prInferDuration(pat,rr,patLen);
-                if (mrow<rr+dur) { noteHere=sv; eraseRow=rr; }
-              }
-              break;
-            }
-          }
-          if (noteHere>=0&&(noteHere<NOTES||prIsSpecial(noteHere))) {
-            if (prIsSpecial(noteHere)) {
-              pat->newData[eraseRow][DIV_PAT_NOTE]=-1;
-            } else {
-              pat->newData[eraseRow][DIV_PAT_NOTE]=-1;
-              for (int ei=1;ei<DIV_MAX_COLS;ei++) pat->newData[eraseRow][ei]=-1;
-              for (int rr=eraseRow+1;rr<patLen;rr++) {
-                if (pat->newData[rr][DIV_PAT_NOTE]==DIV_NOTE_OFF) { pat->newData[rr][DIV_PAT_NOTE]=-1; break; }
-                if (pat->newData[rr][DIV_PAT_NOTE]!=-1) break;
-              }
-              bool prevActive=false;
-              for (int rr=eraseRow-1;rr>=0;rr--) {
-                short pn=pat->newData[rr][DIV_PAT_NOTE];
-                if (pn==DIV_NOTE_OFF||pn==DIV_NOTE_REL) break;
-                if (pn>=0&&pn<NOTES&&!prIsSpecial(pn)) { prevActive=true; break; }
-              }
-              if (prevActive) pat->newData[eraseRow][DIV_PAT_NOTE]=DIV_NOTE_OFF;
-              e->noteOff(prChan);
-            }
-            MARK_MODIFIED;
-          }
-        }
-      }
-
-      if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
-        if (prDragMaybe) {
-          prDragMaybe=false;
-          int dur=prInferDuration(pat,prDragStartR,patLen);
-          prSelRow0=prDragStartR; prSelRow1=ImMin(prDragStartR+dur-1,patLen-1);
-          prSelN0=prDragStartN; prSelN1=prSelN0;
-          if (prNoteUndoOpen) { makeUndo(GUI_UNDO_PATTERN_EDIT); prNoteUndoOpen=false; }
-        }
-        if (prDragging) {
-          prDragging=false;
-          if (prDragDeltaR!=0||prDragDeltaN!=0) {
-            // a plain drag clears the originals first; a Ctrl-drag leaves them (clone)
-            if (!prDragHasCopy) {
-              for (PrDragNote& dn:prDragBuf) {
-                int cpIdx=e->curSubSong->orders.ord[dn.chan][ord];
-                DivPattern* cp=e->curPat[dn.chan].getPattern(cpIdx,true);
-                if (!cp) continue;
-                cp->newData[dn.row][DIV_PAT_NOTE]=-1;
-                if (dn.endRow<patLen&&cp->newData[dn.endRow][DIV_PAT_NOTE]==DIV_NOTE_OFF)
-                  cp->newData[dn.endRow][DIV_PAT_NOTE]=-1;
-              }
-            }
-            for (PrDragNote& dn:prDragBuf) {
-              int nr=ImClamp(dn.row+prDragDeltaR,0,patLen-1);
-              int nn=prSnapScale(ImClamp((int)dn.note+prDragDeltaN,0,NOTES-1));
-              int cpIdx=e->curSubSong->orders.ord[dn.chan][ord];
-              DivPattern* cp=e->curPat[dn.chan].getPattern(cpIdx,true);
-              if (!cp) continue;
-              cp->newData[nr][DIV_PAT_NOTE]=(short)nn;
-              cp->newData[nr][DIV_PAT_INS]=dn.ins;
-              cp->newData[nr][DIV_PAT_VOL]=dn.vol;
-              int nEnd=ImClamp(dn.endRow+prDragDeltaR,0,patLen);
-              if (nEnd<patLen&&nEnd>nr) cp->newData[nEnd][DIV_PAT_NOTE]=DIV_NOTE_OFF;
-            }
-            if (hasSel) {
-              prSelRow0=ImClamp(selR0+prDragDeltaR,0,patLen-1);
-              prSelRow1=ImClamp(selR1+prDragDeltaR,0,patLen-1);
-              prSelN0=ImClamp(selN0+prDragDeltaN,0,NOTES-1);
-              prSelN1=ImClamp(selN1+prDragDeltaN,0,NOTES-1);
-            }
-            MARK_MODIFIED;
-          }
-          prDragBuf.clear(); prDragDeltaR=0; prDragDeltaN=0; prDragHasCopy=false;
-          if (prNoteUndoOpen) { makeUndo(GUI_UNDO_PATTERN_EDIT); prNoteUndoOpen=false; }
-        }
-        if (prNoteUndoOpen) { makeUndo(GUI_UNDO_PATTERN_EDIT); prNoteUndoOpen=false; }
-        if (prSelecting) {
-          prSelecting=false;
-          prSelRow0=ImMin(prSelR0,prSelR1); prSelRow1=ImMax(prSelR0,prSelR1);
-          prSelN0  =ImMin(prSelN0,prSelN1); prSelN1  =ImMax(prSelN0,prSelN1);
-          prDragSelStartR=-1; prDragSelStartN=-1;
-        }
-        if (prPaintHeld>=0) { e->noteOff(prPaintChan>=0?prPaintChan:prChan); prPaintHeld=-1; }
-        prPainting=prResizing=false; prResizeRow=-1; prPaintNote=-1; prPaintChan=-1;
-        prDrawSizing=false; prDrawRow=-1; prDrawDragged=false;
-        if (prPianoHeld>=0&&!hov) { e->noteOff(prChan); prPianoHeld=-1; }
-      }
-      if (ImGui::IsMouseReleased(ImGuiMouseButton_Right)&&prErasing)
-        { makeUndo(GUI_UNDO_PATTERN_EDIT); prErasing=false; }
-    } else {
-      if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-        if (prDragMaybe) { prDragMaybe=false; }
-        if (prDragging) {
-          prDragging=false; prDragBuf.clear(); prDragDeltaR=0; prDragDeltaN=0;
-        }
-        if (prNoteUndoOpen) { makeUndo(GUI_UNDO_PATTERN_EDIT); prNoteUndoOpen=false; }
-        if (prPaintHeld>=0) { e->noteOff(prPaintChan>=0?prPaintChan:prChan); prPaintHeld=-1; }
-        prPainting=prResizing=prSelecting=false; prResizeRow=-1; prPaintNote=-1; prPaintChan=-1;
-        prDrawSizing=false; prDrawRow=-1; prDrawDragged=false;
-        if (prPianoHeld>=0) { e->noteOff(prChan); prPianoHeld=-1; }
-      }
-      if (!ImGui::IsMouseDown(ImGuiMouseButton_Right)&&prErasing)
-        { makeUndo(GUI_UNDO_PATTERN_EDIT); prErasing=false; }
-    }
-
-    drawPianoRollContextMenu(pat,patLen,volMax);
-
-    drawPianoRollKeys(pat,patLen,volMax);
-
+    ImGui::InvisibleButton("##prInteract",ImVec2(pianoW+allW,totalH),ImGuiButtonFlags_MouseButtonLeft|ImGuiButtonFlags_MouseButtonRight|ImGuiButtonFlags_MouseButtonMiddle);
+    PrGrid g;
+    g.ordersLen=ordersLen; g.patLen=patLen; g.volMax=volMax;
+    g.ox=ox; g.oy=oy; g.x0=vx0; g.x1=vx1; g.y0=vy0; g.y1=vy1;
+    g.rowW=rowW; g.noteH=noteH; g.pianoW=pianoW;
+    g.hovered=ImGui::IsItemHovered();
+    if (prDrag!=PR_TIME) prGridMouse(g);
+    drawPianoRollProps(volMax);
   }
 
   ImGui::EndChild();
@@ -2649,1052 +2224,14 @@ void FurnaceGUI::drawPianoRoll() {
     }
   }
 
-  char dynNames[17][64];
-  snprintf(dynNames[0],64,"Volume (0-%d)",volMax);
-  for (int ei=0;ei<ImMin(effectCols,8);ei++) {
-    snprintf(dynNames[1+ei*2],64,"FX%d",ei+1);
-    snprintf(dynNames[1+ei*2+1],64,"FX%dV",ei+1);
-  }
-
-  int maxLane=ImMin(1+effectCols*2,17);
-  if (prEffectLane>=maxLane) prEffectLane=0;
-
-  // build + open the effect picker for an FX column at a given row. OpenPopup
-  // itself is called next to BeginPopup (outside the FX child) so the popup ID
-  // scopes match.
-  auto openFxPicker=[&](int row,int effIdx) {
-    prFxPickerRow=ImClamp(row,0,patLen-1);
-    prFxPickerEffIdx=effIdx;
-    prFxPickerSearch[0]='\0';
-    prFxPickerList.clear();
-    const char* prevName=NULL;
-    DivDispatch* fxDisp=e->getDispatch(e->song.dispatchOfChan[prChan]);
-    int fxDch=e->song.dispatchChanOfChan[prChan];
-    for (int ci=0;ci<256;ci++) {
-      const char* d=e->getEffectDesc((unsigned char)ci,prChan,false);
-      if (d==prevName) continue; // collapse grouped effects (Cxxx etc.)
-      prevName=d;
-      // hide panning effects the channel can't use (mirrors effect list)
-      if (fxColors[ci]==GUI_COLOR_PATTERN_EFFECT_PANNING&&fxDisp) {
-        int outs=fxDisp->getOutputCount();
-        if (outs<2) continue;
-        if (!fxDisp->hasSoftPan(fxDch)&&(ci==0x80||ci==0x83||ci==0x84)) continue;
-        if (outs<3&&ci>=0x88&&ci<=0x8f) continue;
-      }
-      if (!d||!d[0]) continue;
-      if (strstr(d,"compatibility only")) continue; // hide compat-only effects
-      PrFxEntry ent;
-      ent.code=(unsigned char)ci;
-      snprintf(ent.label,sizeof(ent.label),"%s",d);
-      prFxPickerList.push_back(ent);
-    }
-    prFxPickerOpen=true;
-  };
-
   {
-    bool volSel=(prEffectLane==0);
-    if (volSel) ImGui::PushStyleColor(ImGuiCol_Button,ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
-    if (ImGui::Button("Vol")) prEffectLane=0;
-    if (volSel) ImGui::PopStyleColor();
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Volume (0-%d)",volMax);
+    PrFxView v;
+    v.ordersLen=ordersLen; v.patLen=patLen; v.volMax=volMax;
+    v.rowW=rowW; v.pianoW=pianoW; v.width=noteAreaW; v.height=effectLaneH;
+    v.hiA=hiA; v.hiB=hiB;
+    drawPianoRollFx(v);
   }
-  for (int ei=0;ei<ImMin(effectCols,8);ei++) {
-    ImGui::SameLine(0,4);
-    int fxLane=1+ei*2;
-    int fvLane=2+ei*2;
-    bool fxSel=(prEffectLane==fxLane);
-    bool fvSel=(prEffectLane==fvLane);
-
-    char fxBtnLbl[16],fvBtnLbl[16],fxTip[128],fvTip[128];
-    int counts[256]={};
-    for (int r=0;r<patLen;r++) {
-      short fx=pat->newData[r][DIV_PAT_FX(ei)];
-      if (fx>=0&&fx<=0xff) counts[(unsigned char)fx]++;
-    }
-    int maxFx=0,maxCnt=0;
-    for (int i=0;i<256;i++) if (counts[i]>maxCnt) { maxCnt=counts[i]; maxFx=i; }
-    if (maxCnt>0) {
-      const char* d=e->getEffectDesc((unsigned char)maxFx,prChan,false);
-      const char* nameStart=d?d:"";
-      const char* colon=d?strchr(d,':'):NULL;
-      if (colon&&colon[1]==' ') nameStart=colon+2;
-      char sn[48]=""; int ni=0;
-      while(nameStart[ni]&&nameStart[ni]!='('&&ni<46) { sn[ni]=nameStart[ni]; ni++; }
-      while(ni>0&&sn[ni-1]==' ') ni--;
-      sn[ni]=0;
-      snprintf(fxBtnLbl,16,"FX%d",ei+1);
-      snprintf(fxTip,128,"FX column %d  (most used: %02X - %s)",ei+1,(unsigned char)maxFx,sn[0]?sn:"?");
-      snprintf(fvBtnLbl,16,"FX%dV",ei+1);
-      snprintf(fvTip,128,"FX%d value  (effect: %02X - %s)",ei+1,(unsigned char)maxFx,sn[0]?sn:"?");
-    } else {
-      snprintf(fxBtnLbl,16,"FX%d",ei+1);
-      snprintf(fxTip,128,"FX column %d  (no effects set)",ei+1);
-      snprintf(fvBtnLbl,16,"FX%dV",ei+1);
-      snprintf(fvTip,128,"FX%d value  (no effects set)",ei+1);
-    }
-
-    ImVec4 fxBtnCol=(maxCnt>0)
-      ?uiColors[fxColors[(unsigned char)maxFx]]
-      :ImGui::GetStyleColorVec4(ImGuiCol_Button);
-    fxBtnCol.w=fxSel?1.0f:0.55f;
-    ImGui::PushStyleColor(ImGuiCol_Button,fxBtnCol);
-    fxBtnCol.w=1.0f;
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered,fxBtnCol);
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive,fxBtnCol);
-    if (ImGui::Button(fxBtnLbl)) prEffectLane=fxLane;
-    ImGui::PopStyleColor(3);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s",fxTip);
-
-    // caret: open the effect picker for this column directly (at the cursor row)
-    ImGui::SameLine(0,1);
-    char fxCaretId[16]; snprintf(fxCaretId,sizeof(fxCaretId),"##fxc%d",ei);
-    if (ImGui::ArrowButton(fxCaretId,ImGuiDir_Down)) openFxPicker(cursor.y,ei);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Pick an effect for FX%d (placed at the cursor row %d)",ei+1,cursor.y);
-
-    ImGui::SameLine(0,1);
-    ImVec4 fvBtnCol=fxBtnCol; fvBtnCol.w=fvSel?1.0f:0.4f;
-    ImGui::PushStyleColor(ImGuiCol_Button,fvBtnCol);
-    fvBtnCol.w=1.0f;
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered,fvBtnCol);
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive,fvBtnCol);
-    if (ImGui::Button(fvBtnLbl)) prEffectLane=fvLane;
-    ImGui::PopStyleColor(3);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s",fvTip);
-  }
-  if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
-    int dw=-(int)ImGui::GetIO().MouseWheel;
-    if (ImGui::GetIO().KeyCtrl&&dw) prEffectLane=ImClamp(prEffectLane+dw,0,maxLane-1);
-  }
-  ImGui::SameLine();
-  bool canAddFX=(effectCols<8);
-  if (!canAddFX) ImGui::BeginDisabled();
-  if (ImGui::Button("+ FX")) {
-    prepareUndo(GUI_UNDO_PATTERN_EDIT);
-    e->curPat[prChan].effectCols=ImMin((int)e->curPat[prChan].effectCols+1,8);
-    makeUndo(GUI_UNDO_PATTERN_EDIT);
-    MARK_MODIFIED;
-  }
-  if (!canAddFX) ImGui::EndDisabled();
-  if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip(canAddFX?"Add an FX column (max 8)":"Maximum amount of FX reached!");
-  ImGui::SameLine();
-  bool canRemFX=(effectCols>0);
-  if (!canRemFX) ImGui::BeginDisabled();
-  if (ImGui::Button("- FX")) {
-    prepareUndo(GUI_UNDO_PATTERN_EDIT);
-    e->curPat[prChan].effectCols=ImMax((int)e->curPat[prChan].effectCols-1,0);
-    makeUndo(GUI_UNDO_PATTERN_EDIT);
-    MARK_MODIFIED;
-  }
-  if (!canRemFX) ImGui::EndDisabled();
-  if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip(canRemFX?"Remove an FX column":"No FX columns to remove!");
-
-  // reference: the active FX column's effect at the cursor row + its description
-  {
-    int refEffIdx=(prEffectLane>0)?(((prEffectLane&1)==1)?(prEffectLane-1)/2:(prEffectLane-2)/2):-1;
-    ImGui::SameLine();
-    float helpW=ImGui::CalcTextSize("?").x+ImGui::GetStyle().FramePadding.x*2;
-    float clipR=ImGui::GetWindowPos().x+ImGui::GetWindowWidth()-helpW-ImGui::GetStyle().WindowPadding.x*2.0f-8.0f;
-    ImVec2 tp=ImGui::GetCursorScreenPos(); tp.y+=ImGui::GetStyle().FramePadding.y;
-    ImDrawList* tdl=ImGui::GetWindowDrawList();
-    tdl->PushClipRect(ImVec2(tp.x,tp.y-2.0f),ImVec2(ImMax(tp.x,clipR),tp.y+ImGui::GetTextLineHeight()+2.0f),true);
-    if (refEffIdx<0||refEffIdx>=effectCols) {
-      tdl->AddText(tp,IM_COL32(130,130,130,255),"Volume lane");
-    } else {
-      int rrow=ImClamp(cursor.y,0,patLen-1);
-      short rc=pat->newData[rrow][DIV_PAT_FX(refEffIdx)];
-      char tag[16]; snprintf(tag,sizeof(tag),"FX%d",refEffIdx+1);
-      tdl->AddText(tp,IM_COL32(170,170,170,255),tag);
-      float xx=tp.x+ImGui::CalcTextSize(tag).x+8.0f;
-      if (rc>=0) {
-        char cc[4]; snprintf(cc,sizeof(cc),"%02X",(unsigned char)rc);
-        tdl->AddText(ImVec2(xx,tp.y),ImGui::ColorConvertFloat4ToU32(uiColors[fxColors[(unsigned char)rc]]),cc);
-        xx+=ImGui::CalcTextSize(cc).x+8.0f;
-        const char* d=e->getEffectDesc((unsigned char)rc,prChan,false);
-        const char* desc=d?d:"(unmapped)";
-        const char* colon=d?strchr(d,':'):NULL;
-        if (colon&&colon[1]==' ') desc=colon+2;
-        tdl->AddText(ImVec2(xx,tp.y),IM_COL32(225,225,225,255),desc);
-      } else {
-        char none[48]; snprintf(none,sizeof(none),"(no effect at row %d)",rrow);
-        tdl->AddText(ImVec2(xx,tp.y),IM_COL32(130,130,130,255),none);
-      }
-    }
-    tdl->PopClipRect();
-  }
-  {
-    float fxBtnW=ImGui::CalcTextSize("?").x+ImGui::GetStyle().FramePadding.x*2;
-    ImGui::SameLine(ImGui::GetWindowWidth()-fxBtnW-ImGui::GetStyle().WindowPadding.x);
-    if (ImGui::SmallButton("?##fxHelp")) prFxHelpOpen=!prFxHelpOpen;
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("FX bar help");
-    if (prFxHelpOpen) {
-      ImVec2 fxWinPos=ImGui::GetWindowPos();
-      ImGui::SetNextWindowPos(ImVec2(fxWinPos.x+ImGui::GetWindowWidth(),ImGui::GetItemRectMax().y),ImGuiCond_Appearing,ImVec2(1.0f,0.0f));
-      ImGui::SetNextWindowSize(ImVec2(300.0f*(float)dpiScale,0),ImGuiCond_Appearing);
-      if (ImGui::Begin("FX Bar Help##fxHelpWin",&prFxHelpOpen,ImGuiWindowFlags_NoScrollbar)) {
-        ImGui::TextUnformatted("FX Bar - how to use:");
-        ImGui::Separator();
-        ImGui::TextUnformatted("Lane selector: choose which data to view/edit");
-        char volLaneDesc[64];
-        snprintf(volLaneDesc,sizeof(volLaneDesc),"  Vol      - note volume per row (0 to %d)",volMax);
-        ImGui::TextUnformatted(volLaneDesc);
-        ImGui::TextUnformatted("  FX1..8   - effect code column (00 to FF)");
-        ImGui::TextUnformatted("  FX1V..8V - effect value column (00 to FF)");
-        ImGui::Separator();
-        ImGui::TextUnformatted("On a Vol / value (FXnV) lane:");
-        ImGui::TextUnformatted("  Left-click - set value (x/y effects: two L/R bands)");
-        ImGui::TextUnformatted("  Left-drag  - duplicate that value across rows");
-        ImGui::TextUnformatted("  Right-click drag - draw a slope between two rows");
-        ImGui::TextUnformatted("    Mouse wheel while RMB held - adjust slope tension");
-        ImGui::TextUnformatted("On an effect-code (FXn) lane:");
-        ImGui::TextUnformatted("  Left-click - open the effect picker (searchable)");
-        ImGui::TextUnformatted("  Shift+drag - stamp the hovered effect across rows");
-        ImGui::TextUnformatted("  Right-click drag - erase effects across rows");
-        ImGui::TextUnformatted("Shift + LMB drag on a value lane - erase values");
-        ImGui::Separator();
-        ImGui::TextUnformatted("Clipboard:");
-        ImGui::TextUnformatted("  Ctrl + drag - select a row range");
-        ImGui::TextUnformatted("  Ctrl+C / Ctrl+X - copy / cut, Ctrl+V - paste at mouse");
-        ImGui::TextUnformatted("    FXn  lane copies the effect (code + value)");
-        ImGui::TextUnformatted("    FXnV lane copies the value only");
-        ImGui::TextUnformatted("    Vol  lane copies the volume");
-        ImGui::Separator();
-        ImGui::TextUnformatted("Mouse wheel on lane selector - switch lanes");
-        ImGui::TextUnformatted("+ FX button - add an effect column (up to 8)");
-        ImGui::TextUnformatted("- FX button - remove the last effect column");
-      }
-      ImGui::End();
-    }
-  }
-
-  bool isEffNum=(prEffectLane>0&&(prEffectLane&1)==1);
-  int laneEffIdx=0, laneCol=DIV_PAT_VOL, laneMax=volMax;
-  if (prEffectLane==0) {
-    laneCol=DIV_PAT_VOL; laneMax=volMax;
-  } else if (isEffNum) {
-    laneEffIdx=(prEffectLane-1)/2;
-    laneCol=DIV_PAT_FX(laneEffIdx); laneMax=0xff;
-  } else {
-    laneEffIdx=(prEffectLane-2)/2;
-    laneCol=DIV_PAT_FXVAL(laneEffIdx); laneMax=0xff;
-  }
-  // when the active value lane holds an x/y effect, it edits as two stacked
-  // 0-F bands (top = x/left, bottom = y/right) instead of one magnitude bar
-  int fxLaneXyCode=-1;
-  if (!isEffNum&&prEffectLane>0) {
-    short cc=pat->newData[ImClamp(cursor.y,0,patLen-1)][DIV_PAT_FX(laneEffIdx)];
-    const char* cd=(cc>=0)?e->getEffectDesc((unsigned char)cc,prChan,false):NULL;
-    if (cd&&strstr(cd,"y:")) fxLaneXyCode=cc;
-  }
-  bool fxLaneXy=(fxLaneXyCode>=0);
-  // hard-pan chips (SN76489 etc.) only do left / right / both, so panning
-  // values snap to {00, 01, 10, 11}
-  DivDispatch* fxPanDisp=e->getDispatch(e->song.dispatchOfChan[prChan]);
-  // a stereo channel without soft pan can only route left, right or both (SN76489,
-  // OPL3 FM, YM2612, ...). channels that report soft pan (the dispatch's own
-  // capability) carry a graduated value per side and keep the full 0-F editor.
-  bool fxHardPan=(fxPanDisp&&fxPanDisp->getOutputCount()>=2&&!fxPanDisp->hasSoftPan(e->song.dispatchChanOfChan[prChan]));
-  // pull a value range out of an effect's description text, if one is stated.
-  // furnace has no central range table, so this reads the human description:
-  // bit fields "(bit 0-3: ...)", enums "(0: a, 1: b)", ranges "(00 to 18)" /
-  // "(0-7)", and operator levels "(0 highest, 7F lowest)". returns false (no
-  // clamp) for nibble effects, single labels, full 0-FF ranges, and any effect
-  // whose upper region is also meaningful ("80 and higher halt").
-  auto fxDescRange=[](const char* d,int& outLo,int& outHi)->bool {
-    if (!d||strstr(d,"y:")) return false;
-    if (strstr(d,"halt")||strstr(d,"and higher")||strstr(d,"and above")) return false;
-    #define PR_ISHEX(c) (((c)>='0'&&(c)<='9')||(((c)|32)>='a'&&((c)|32)<='f'))
-    #define PR_HEXV(c) ((c)<='9'?(c)-'0':(((c)|32)-'a'+10))
-    #define PR_ISALPHA(c) (((c)|32)>='a'&&((c)|32)<='z')
-    // bit fields: value spans bits 0..maxBit, written "bit N", "bits N-M", "bit N/M"
-    int maxBit=-1;
-    for (const char* p=d;(p=strstr(p,"bit"));p+=3) {
-      const char* q=p+3; if (*q=='s') q++;
-      while (*q==' ') q++;
-      while (*q>='0'&&*q<='9') {
-        int b=0; while (*q>='0'&&*q<='9') { b=b*10+(*q-'0'); q++; }
-        if (b>maxBit) maxBit=b;
-        if ((*q=='-'||*q=='/')&&q[1]>='0'&&q[1]<='9') q++; else break;
-      }
-    }
-    if (maxBit>=0) {
-      if (maxBit>=7) return false;
-      outLo=0; outHi=(1<<(maxBit+1))-1; return true;
-    }
-    // enums "(0: a, 1: b)" / "(0: a, 1-3: b)": hex token (or range) before ':'.
-    // require >=2 entries so a lone label like "(80: center)" isn't a range.
-    int emin=256,emax=-1,ecount=0;
-    for (const char* s=d;*s;) {
-      if (PR_ISHEX(*s)&&!(s>d&&(PR_ISHEX(s[-1])||PR_ISALPHA(s[-1])))) {
-        const char* t=s; int lo=0; while (PR_ISHEX(*t)) { lo=lo*16+PR_HEXV(*t); t++; }
-        int hi=lo;
-        if (*t=='-'&&PR_ISHEX(t[1])) { t++; hi=0; while (PR_ISHEX(*t)) { hi=hi*16+PR_HEXV(*t); t++; } }
-        if (*t==':') { if (lo<emin) emin=lo; if (hi>emax) emax=hi; ecount++; s=t+1; continue; }
-      }
-      s++;
-    }
-    if (ecount>=2&&emax>=0&&emax<=255&&emin<=emax&&!(emin==0&&emax==255)) { outLo=emin; outHi=emax; return true; }
-    // operator level: "(0 highest, 7F lowest)"
-    const char* lw=strstr(d,"lowest");
-    if (lw) {
-      const char* a=lw; while (a>d&&a[-1]==' ') a--;
-      const char* e2=a; while (a>d&&PR_ISHEX(a[-1])) a--;
-      if (a<e2&&(a==d||!PR_ISALPHA(a[-1]))) {
-        int hi=0; for (const char* q=a;q<e2;q++) hi=hi*16+PR_HEXV(*q);
-        if (hi>0&&hi<255) { outLo=0; outHi=hi; return true; }
-      }
-    }
-    // explicit "(N to M)" ranges. take the widest if several are listed.
-    // the hex tokens must be standalone (not the tail/head of an English word,
-    // so "Write to delta" doesn't read as a range).
-    int minLo=256,maxHi=-1;
-    for (const char* p=strstr(d," to ");p;p=strstr(p+4," to ")) {
-      const char* a=p;  while (a>d&&PR_ISHEX(a[-1])) a--;
-      const char* b=p+4; const char* be=b; while (PR_ISHEX(*be)) be++;
-      if (a<p&&be>b&&(a==d||!PR_ISALPHA(a[-1]))&&!PR_ISALPHA(*be)) {
-        int lo=0,hi=0;
-        for (const char* q=a;q<p;q++) lo=lo*16+PR_HEXV(*q);
-        for (const char* q=b;q<be;q++) hi=hi*16+PR_HEXV(*q);
-        if (lo>=0&&hi<=255&&lo<hi) { if (lo<minLo) minLo=lo; if (hi>maxHi) maxHi=hi; }
-      }
-    }
-    if (maxHi>=0&&!(minLo==0&&maxHi==255)) { outLo=minLo; outHi=maxHi; return true; }
-    // bare "(N-M)" ranges, e.g. channel sources "(0-7)"
-    for (const char* p=d+1;*p;p++) {
-      if (*p=='-'&&PR_ISHEX(p[1])&&PR_ISHEX(p[-1])) {
-        const char* a=p;  while (a>d&&PR_ISHEX(a[-1])) a--;
-        const char* b=p+1; const char* be=b; while (PR_ISHEX(*be)) be++;
-        if (*be==':') continue; // an enum entry, handled above
-        if (a<p&&be>b&&(a==d||!PR_ISALPHA(a[-1]))&&!PR_ISALPHA(*be)) {
-          int lo=0,hi=0;
-          for (const char* q=a;q<p;q++) lo=lo*16+PR_HEXV(*q);
-          for (const char* q=b;q<be;q++) hi=hi*16+PR_HEXV(*q);
-          if (lo>=0&&hi<=255&&lo<hi&&!(lo==0&&hi==255)) { outLo=lo; outHi=hi; return true; }
-        }
-      }
-    }
-    #undef PR_ISHEX
-    #undef PR_HEXV
-    #undef PR_ISALPHA
-    return false;
-  };
-  auto fxSnapVal=[&](int rowFxCode,int v)->int {
-    if (rowFxCode<0) return v;
-    unsigned char code=(unsigned char)rowFxCode;
-    // hard-pan panning: only none / left / right / both (a snap, not a range)
-    if (fxHardPan&&fxColors[code]==GUI_COLOR_PATTERN_EFFECT_PANNING)
-      return ((v&0xf0)?0x10:0)|((v&0x0f)?0x01:0);
-    // valid span = what the chip's value conversion accepts (engine-probed,
-    // authoritative) intersected with any range the description states. computed
-    // once per effect code, cached per channel.
-    if (prFxValidChan!=prChan) { prFxValidChan=prChan; memset(prFxValidHi,-1,sizeof(prFxValidHi)); }
-    if (prFxValidHi[code]<0) {
-      int lo=0, hi=255;
-      int plo=-1,phi=-1;
-      for (int cand=0;cand<256;cand++) if (e->effectValIsValid(prChan,code,(unsigned char)cand)) { if (plo<0) plo=cand; phi=cand; }
-      if (plo>=0) { if (plo>lo) lo=plo; if (phi<hi) hi=phi; }
-      int dlo,dhi;
-      if (fxDescRange(e->getEffectDesc(code,prChan,false),dlo,dhi)) { if (dlo>lo) lo=dlo; if (dhi<hi) hi=dhi; }
-      if (lo>hi) { lo=0; hi=255; }
-      prFxValidLo[code]=(short)lo; prFxValidHi[code]=(short)hi;
-    }
-    return ImClamp(v,(int)prFxValidLo[code],(int)prFxValidHi[code]);
-  };
-  // an x/y effect splits its byte into two independent nibbles (its description
-  // names the low nibble "y:")
-  auto fxIsNibble=[&](int code)->bool {
-    if (code<0) return false;
-    const char* d=e->getEffectDesc((unsigned char)code,prChan,false);
-    return d&&strstr(d,"y:")!=NULL;
-  };
-  ImU32 laneBarColorBase=(prEffectLane==0)
-    ?ImGui::ColorConvertFloat4ToU32(uiColors[GUI_COLOR_PIANO_ROLL_FX_VOL])
-    :(isEffNum
-      ?ImGui::ColorConvertFloat4ToU32(uiColors[GUI_COLOR_PIANO_ROLL_FX_NUM])
-      :ImGui::ColorConvertFloat4ToU32(uiColors[GUI_COLOR_PIANO_ROLL_FX_VAL]));
-
-  const float fxRowsPerLane=ImMax(20.0f*(float)dpiScale,fxRowH);
-  const float fxRowsContentH=prFxRows?(fxRowsPerLane*(float)maxLane):effectLaneH;
-  ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize,prFxRows?ImGui::GetStyle().ScrollbarSize:0.0f);
-  ImGui::SetNextWindowContentSize(ImVec2(pianoW+allW,fxRowsContentH));
-  if (ImGui::BeginChild("##prFX",ImVec2(noteAreaW,effectLaneH),false,
-      ImGuiWindowFlags_HorizontalScrollbar|(prFxRows?ImGuiWindowFlags_None:ImGuiWindowFlags_NoScrollWithMouse))) {
-    if (settings.prFontScale!=1.0f) ImGui::SetWindowFontScale(settings.prFontScale);
-    ImGui::SetScrollX(prSyncScrollX);
-    // intended scroll (see grid) to avoid playhead jitter
-    float fxSX=prSyncScrollX;
-    {
-      float maxSX=ImGui::GetScrollMaxX();
-      if (maxSX>0.0f&&fxSX>maxSX) fxSX=maxSX;
-    }
-    ImDrawList* dl=ImGui::GetWindowDrawList();
-    ImVec2 wp2=ImGui::GetWindowPos();
-    float ox2=wp2.x-fxSX;
-    float vx0=wp2.x,vx1=wp2.x+ImGui::GetWindowWidth();
-    float sbSz=ImGui::GetStyle().ScrollbarSize;
-    float lBot=wp2.y+ImGui::GetWindowHeight()-sbSz-2;
-    float lTop=wp2.y+2;
-    float lH=lBot-lTop;
-    const float fxPad=4.0f*dpiScale;
-    float lHpadded=lH+2.0f*fxPad;
-    ImVec2 fSz=ImGui::CalcTextSize("FF");
-    const float fxZeroH=ImMax(8.0f*(float)dpiScale,fSz.y*0.5f);
-    float lBarBot=lBot-fxZeroH;
-    float lBarH=lBarBot-lTop;
-
-    for (int vi=0;vi<ordersLen;vi++) {
-      float fxBase=ox2+pianoW+(float)vi*totalW;
-      if (fxBase+totalW<vx0||fxBase>vx1) continue;
-      bool viCur=(vi==ord);
-      float ghostAlpha=viCur?1.0f:0.45f;
-
-      int viPatIdx=e->curSubSong->orders.ord[prChan][vi];
-      DivPattern* viPat=e->curPat[prChan].getPattern(viPatIdx,viCur);
-      if (!viPat) continue;
-
-      dl->AddRectFilled(ImVec2(fxBase,wp2.y),ImVec2(fxBase+totalW,wp2.y+effectLaneH),
-        prColorMulAlpha(uiColors[GUI_COLOR_PIANO_ROLL_BG],viCur?0.85f:0.6f));
-      for (int r=0;r<=patLen;r++) {
-        float cx=fxBase+r*rowW;
-        if (cx<vx0-rowW||cx>vx1+rowW) continue;
-        ImU32 gc=(r%hiB==0)?cGridHi2:(r%hiA==0)?cGridHi1:cGrid;
-        if (!viCur) { ImU32 a=(gc>>24)&0xFF; gc=(gc&0x00FFFFFF)|((ImU32)(a*0.4f)<<24); }
-        dl->AddLine(ImVec2(cx,wp2.y),ImVec2(cx,wp2.y+effectLaneH),gc);
-      }
-      dl->AddLine(ImVec2(fxBase,wp2.y),ImVec2(fxBase,wp2.y+effectLaneH),IM_COL32(255,255,255,viCur?80:30),2.0f);
-
-      if (!prFxRows) {
-
-        if (viCur) {
-          dl->AddLine(ImVec2(fxBase,lBarBot),ImVec2(fxBase+totalW,lBarBot),IM_COL32(255,255,255,30));
-          dl->AddRectFilled(ImVec2(fxBase,lBarBot),ImVec2(fxBase+totalW,lBot),IM_COL32(0,0,0,40));
-          { char qlbl[8];
-            if (prEffectLane==0) snprintf(qlbl,8,"0");
-            else snprintf(qlbl,8,"00");
-            dl->AddText(ImVec2(fxBase+2,lBarBot+1),IM_COL32(140,140,140,80),qlbl); }
-          if (!isEffNum) for (int q=1;q<4;q++) {
-            float qy=lBarBot-lBarH*(q/4.0f);
-            dl->AddLine(ImVec2(fxBase,qy),ImVec2(fxBase+totalW,qy),(q==2)?cGridHi1:cGrid);
-            char qlbl[16];
-            int qv=(int)(laneMax*q/4.0f+0.5f);
-            if (prEffectLane==0) snprintf(qlbl,sizeof(qlbl),"%d",qv);
-            else snprintf(qlbl,sizeof(qlbl),"%02X",(unsigned char)qv);
-            dl->AddText(ImVec2(fxBase+2,qy-fSz.y*0.5f),IM_COL32(140,140,140,100),qlbl);
-          }
-        }
-        dl->PushClipRect(ImVec2(fxBase,lTop),ImVec2(fxBase+totalW,lBot+fxPad),true);
-        if (viCur&&prFxSelR0>=0&&prFxSelR1>=0) {
-          int sa=ImMin(prFxSelR0,prFxSelR1), sb=ImMax(prFxSelR0,prFxSelR1);
-          float sx0=fxBase+sa*rowW, sx1=fxBase+(sb+1)*rowW;
-          dl->AddRectFilled(ImVec2(sx0,lTop),ImVec2(sx1,lBot),IM_COL32(120,180,255,40));
-          dl->AddRect(ImVec2(sx0,lTop),ImVec2(sx1,lBot),IM_COL32(150,200,255,160));
-        }
-        for (int r=0;r<patLen;r++) {
-          short val=viPat->newData[r][laneCol];
-          if (val<0) continue;
-          short cv=(short)ImClamp((int)val,0,laneMax);
-          float bx0=fxBase+r*rowW+1;
-          float bx1=fxBase+(r+1)*rowW-1;
-          if (bx1<vx0||bx0>vx1) continue;
-          float norm=(laneMax>0)?(float)cv/(float)laneMax:0.0f;
-          float bw=bx1-bx0;
-
-          if (isEffNum) {
-            // effect codes aren't magnitudes: draw a colored cell with the hex
-            ImVec4 c4=uiColors[fxColors[(unsigned char)cv]];
-            float a=viCur?1.0f:ghostAlpha;
-            float cy0=lTop+1.0f, cy1=lBarBot-1.0f;
-            int cr=(int)(c4.x*255),cg=(int)(c4.y*255),cb=(int)(c4.z*255);
-            dl->AddRectFilled(ImVec2(bx0,cy0),ImVec2(bx1,cy1),IM_COL32(cr,cg,cb,(int)(70*a)),2.0f);
-            dl->AddRect(ImVec2(bx0,cy0),ImVec2(bx1,cy1),IM_COL32(cr,cg,cb,(int)(170*a)),2.0f);
-            if (viCur&&bw>=fSz.x) {
-              char hx[8]; snprintf(hx,sizeof(hx),"%02X",(unsigned char)cv);
-              ImVec2 ts=ImGui::CalcTextSize(hx);
-              dl->AddText(ImVec2(bx0+(bw-ts.x)*0.5f,cy0+((cy1-cy0)-ts.y)*0.5f),IM_COL32(255,255,255,(int)(235*a)),hx);
-            }
-            continue;
-          }
-
-          // x/y nibble value: two stacked 0-F bands (top = x/left, bottom = y/
-          // right). on a hard-pan chip, panning collapses to on/off per side.
-          if (!isEffNum&&prEffectLane>0) {
-            short fxc=viPat->newData[r][DIV_PAT_FX(laneEffIdx)];
-            if (fxIsNibble(fxc)) {
-              bool panTog=(fxHardPan&&fxColors[(unsigned char)fxc]==GUI_COLOR_PATTERN_EFFECT_PANNING);
-              ImVec4 c4=uiColors[fxColors[(unsigned char)fxc]];
-              float a=viCur?1.0f:ghostAlpha;
-              float cy0=lTop+1.0f, cy1=lBarBot-1.0f, cyMid=(cy0+cy1)*0.5f;
-              int cr=(int)(c4.x*255),cg=(int)(c4.y*255),cb=(int)(c4.z*255);
-              int xn=((int)cv>>4)&0xf, yn=(int)cv&0xf;
-              float xf=panTog?((xn>0)?1.0f:0.0f):((float)xn/15.0f);
-              float yf=panTog?((yn>0)?1.0f:0.0f):((float)yn/15.0f);
-              dl->AddRectFilled(ImVec2(bx0,cy0),ImVec2(bx1,cy1),IM_COL32(cr,cg,cb,(int)(26*a)),1.0f);
-              float xh=xf*(cyMid-cy0);
-              if (xh>0.0f) dl->AddRectFilled(ImVec2(bx0,cyMid-xh),ImVec2(bx1,cyMid-0.5f),IM_COL32(cr,cg,cb,(int)(195*a)),1.0f);
-              float yh=yf*(cy1-cyMid);
-              if (yh>0.0f) dl->AddRectFilled(ImVec2(bx0,cy1-yh),ImVec2(bx1,cy1),IM_COL32(cr,cg,cb,(int)(135*a)),1.0f);
-              dl->AddLine(ImVec2(bx0,cyMid),ImVec2(bx1,cyMid),IM_COL32(0,0,0,(int)(150*a)));
-              dl->AddRect(ImVec2(bx0,cy0),ImVec2(bx1,cy1),IM_COL32(cr,cg,cb,(int)(110*a)),1.0f);
-              if (viCur&&bw>=fSz.x) {
-                const char* H="0123456789ABCDEF";
-                char xd[3], yd[3];
-                if (panTog) { snprintf(xd,3,"%s",xn>0?"L":"-"); snprintf(yd,3,"%s",yn>0?"R":"-"); }
-                else { xd[0]=H[xn]; xd[1]=0; yd[0]=H[yn]; yd[1]=0; }
-                dl->AddText(ImVec2(bx0+(bw-ImGui::CalcTextSize(xd).x)*0.5f,cy0+((cyMid-cy0)-fSz.y)*0.5f),IM_COL32(255,255,255,(int)(230*a)),xd);
-                dl->AddText(ImVec2(bx0+(bw-ImGui::CalcTextSize(yd).x)*0.5f,cyMid+((cy1-cyMid)-fSz.y)*0.5f),IM_COL32(255,255,255,(int)(230*a)),yd);
-              }
-              continue;
-            }
-          }
-
-          ImU32 laneBarColor=laneBarColorBase;
-          if (isEffNum) {
-            laneBarColor=ImGui::ColorConvertFloat4ToU32(uiColors[fxColors[(unsigned char)cv]]);
-          } else if (!isEffNum&&prEffectLane>0) {
-            short fxCode=viPat->newData[r][DIV_PAT_FX(laneEffIdx)];
-            if (fxCode>=0) laneBarColor=ImGui::ColorConvertFloat4ToU32(uiColors[fxColors[(unsigned char)fxCode]]);
-          }
-
-          if (!viCur) {
-            ImVec4 cv4=ImGui::ColorConvertU32ToFloat4(laneBarColor);
-            cv4.w*=ghostAlpha;
-            laneBarColor=ImGui::ColorConvertFloat4ToU32(cv4);
-          }
-
-          if (cv==0) {
-            dl->AddRectFilled(ImVec2(bx0,lBarBot),ImVec2(bx1,lBot),laneBarColor,1.0f);
-            if (viCur&&bw>=fSz.x+2) {
-              if (isEffNum) {
-                const char* desc=e->getEffectDesc(0,prChan,false);
-                const char* nameStart=desc?desc:"";
-                const char* colon=desc?strchr(desc,':'):NULL;
-                if (colon&&colon[1]==' ') nameStart=colon+2;
-                char sd[32]=""; int ni=0;
-                while(nameStart[ni]&&nameStart[ni]!='('&&ni<30) { sd[ni]=nameStart[ni]; ni++; }
-                while(ni>0&&sd[ni-1]==' ') ni--;
-                sd[ni]=0;
-                dl->AddText(ImVec2(bx0+1,lBarBot+1),IM_COL32(255,255,255,180),sd[0]?sd:"00");
-              } else {
-                dl->AddText(ImVec2(bx0+1,lBarBot+1),IM_COL32(255,255,255,180),"00");
-              }
-            }
-          } else {
-            float bh=norm*lBarH;
-            float by0=lBarBot-bh;
-            dl->AddRectFilled(ImVec2(bx0,by0),ImVec2(bx1,lBarBot),laneBarColor,1.5f);
-            dl->AddRect(ImVec2(bx0,by0),ImVec2(bx1,lBarBot),IM_COL32(255,255,255,viCur?25:10),1.5f);
-            if (viCur&&bw>=fSz.x+2&&bh>=fSz.y) {
-              char vs[8];
-              if (prEffectLane==0) snprintf(vs,8,"%d",(int)cv);
-              else snprintf(vs,8,"%02X",(unsigned char)cv);
-              dl->AddText(ImVec2(bx0+1,by0+1),IM_COL32(255,255,255,200),vs);
-            }
-            if (viCur&&isEffNum&&bw>=fSz.x+2) {
-              const char* desc=e->getEffectDesc((unsigned char)cv,prChan,false);
-              if (desc&&desc[0]) {
-                const char* nameStart=desc;
-                const char* colon=strchr(desc,':');
-                if (colon&&colon[1]==' ') nameStart=colon+2;
-                char sd[32]=""; int ni=0;
-                while(nameStart[ni]&&nameStart[ni]!='('&&ni<30) { sd[ni]=nameStart[ni]; ni++; }
-                while(ni>0&&sd[ni-1]==' ') ni--;
-                sd[ni]=0;
-                if (ni>0) dl->AddText(ImVec2(bx0+1,lBarBot-fSz.y-1),IM_COL32(255,255,255,180),sd);
-              }
-            }
-          }
-        }
-        dl->PopClipRect();
-
-        if (viCur&&prFxViewAll) {
-          dl->PushClipRect(ImVec2(fxBase,lTop),ImVec2(fxBase+totalW,lBot+fxPad),true);
-          for (int li=0;li<maxLane;li++) {
-            if (li==prEffectLane) continue;
-            bool liIsEffNum=(li>0&&(li&1)==1);
-            int liEffIdx=0;
-            int liCol=DIV_PAT_VOL, liMax=volMax;
-            if (li==0) { liCol=DIV_PAT_VOL; liMax=volMax; }
-            else if (liIsEffNum) { liEffIdx=(li-1)/2; liCol=DIV_PAT_FX(liEffIdx); liMax=0xff; }
-            else { liEffIdx=(li-2)/2; liCol=DIV_PAT_FXVAL(liEffIdx); liMax=0xff; }
-            ImU32 ghostBase=(li==0)
-              ?ImGui::ColorConvertFloat4ToU32(uiColors[GUI_COLOR_PIANO_ROLL_FX_VOL])
-              :(liIsEffNum
-                ?ImGui::ColorConvertFloat4ToU32(uiColors[GUI_COLOR_PIANO_ROLL_FX_NUM])
-                :ImGui::ColorConvertFloat4ToU32(uiColors[GUI_COLOR_PIANO_ROLL_FX_VAL]));
-            for (int r=0;r<patLen;r++) {
-              short val=viPat->newData[r][liCol];
-              if (val<0) continue;
-              float bx0=fxBase+r*rowW+1;
-              float bx1=fxBase+(r+1)*rowW-1;
-              if (bx1<vx0||bx0>vx1) continue;
-              short cv=(short)ImClamp((int)val,0,liMax);
-              float norm=(liMax>0)?(float)cv/(float)liMax:0.0f;
-              float bh=ImMax(norm*lHpadded,2.0f);
-              float by0=(lBot+fxPad)-bh;
-              ImU32 gc=ghostBase;
-              if (liIsEffNum) gc=ImGui::ColorConvertFloat4ToU32(uiColors[fxColors[(unsigned char)cv]]);
-              else if (!liIsEffNum&&li>0) {
-                short fxCode=viPat->newData[r][DIV_PAT_FX(liEffIdx)];
-                if (fxCode>=0) gc=ImGui::ColorConvertFloat4ToU32(uiColors[fxColors[(unsigned char)fxCode]]);
-              }
-              ImVec4 gcv=ImGui::ColorConvertU32ToFloat4(gc); gcv.w*=0.35f;
-              dl->AddRectFilled(ImVec2(bx0,by0),ImVec2(bx1,lBot+fxPad),ImGui::ColorConvertFloat4ToU32(gcv));
-            }
-          }
-          dl->PopClipRect();
-        }
-      } else {
-        float rowsTop=wp2.y-ImGui::GetScrollY();
-        float rH=fxRowsPerLane;
-        for (int li=0;li<maxLane;li++) {
-          bool liIsEffNum=(li>0&&(li&1)==1);
-          int liEffIdx=0;
-          int liCol=DIV_PAT_VOL, liMax=volMax;
-          if (li==0) { liCol=DIV_PAT_VOL; liMax=volMax; }
-          else if (liIsEffNum) { liEffIdx=(li-1)/2; liCol=DIV_PAT_FX(liEffIdx); liMax=0xff; }
-          else { liEffIdx=(li-2)/2; liCol=DIV_PAT_FXVAL(liEffIdx); liMax=0xff; }
-
-          float ry0=rowsTop+li*rH;
-          float ry1=ry0+rH;
-          bool isActive=(li==prEffectLane);
-
-          if (viCur&&isActive)
-            dl->AddRectFilled(ImVec2(fxBase,ry0),ImVec2(fxBase+totalW,ry1),IM_COL32(255,255,255,18));
-          dl->AddLine(ImVec2(fxBase,ry1),ImVec2(fxBase+totalW,ry1),cGrid);
-
-          ImU32 rowBarColor=(li==0)
-            ?ImGui::ColorConvertFloat4ToU32(uiColors[GUI_COLOR_PIANO_ROLL_FX_VOL])
-            :(liIsEffNum
-              ?ImGui::ColorConvertFloat4ToU32(uiColors[GUI_COLOR_PIANO_ROLL_FX_NUM])
-              :ImGui::ColorConvertFloat4ToU32(uiColors[GUI_COLOR_PIANO_ROLL_FX_VAL]));
-
-          dl->PushClipRect(ImVec2(fxBase,ry0),ImVec2(fxBase+totalW,ry1),true);
-          for (int r=0;r<patLen;r++) {
-            short val=viPat->newData[r][liCol];
-            if (val<0) continue;
-            float bx0=fxBase+r*rowW+1;
-            float bx1=fxBase+(r+1)*rowW-1;
-            if (bx1<vx0||bx0>vx1) continue;
-            short cv=(short)ImClamp((int)val,0,liMax);
-            float norm=(liMax>0)?(float)cv/(float)liMax:0.0f;
-            float fillW=ImMax(norm*(bx1-bx0),2.0f);
-            ImU32 bc=rowBarColor;
-            if (liIsEffNum) bc=ImGui::ColorConvertFloat4ToU32(uiColors[fxColors[(unsigned char)cv]]);
-            else if (!liIsEffNum&&li>0) {
-              short fxCode=viPat->newData[r][DIV_PAT_FX(liEffIdx)];
-              if (fxCode>=0) bc=ImGui::ColorConvertFloat4ToU32(uiColors[fxColors[(unsigned char)fxCode]]);
-            }
-            if (!viCur) {
-              ImVec4 bc4=ImGui::ColorConvertU32ToFloat4(bc); bc4.w*=ghostAlpha;
-              bc=ImGui::ColorConvertFloat4ToU32(bc4);
-            }
-            float insetY=ry0+1;
-            float insetY1=ry1-1;
-            dl->AddRectFilled(ImVec2(bx0,insetY),ImVec2(bx0+fillW,insetY1),bc);
-            if (viCur&&rH>=fSz.y+2) {
-              char vs[8];
-              if (li==0) snprintf(vs,8,"%d",(int)cv);
-              else snprintf(vs,8,"%02X",(unsigned char)cv);
-              dl->AddText(ImVec2(bx0+2,insetY+1),IM_COL32(255,255,255,200),vs);
-            }
-          }
-          dl->PopClipRect();
-        }
-      }
-    }
-
-    if (e->isPlaying()&&playOrder==ord) {
-      float phx=ox2+pianoW+(float)playOrder*totalW+oldRow*rowW;
-      dl->AddLine(ImVec2(phx,wp2.y),ImVec2(phx,wp2.y+effectLaneH),cHead,2.0f);
-    }
-
-    dl->AddRectFilled(wp2,ImVec2(wp2.x+pianoW,wp2.y+effectLaneH),
-      prColorMulAlpha(uiColors[GUI_COLOR_PIANO_ROLL_BG],1.25f));
-    dl->PushClipRect(wp2,ImVec2(wp2.x+pianoW,wp2.y+effectLaneH),true);
-    if (prFxRows) {
-      float rowsTop=wp2.y-ImGui::GetScrollY();
-      float rH=fxRowsPerLane;
-      for (int li=0;li<maxLane;li++) {
-        float ry0=rowsTop+li*rH;
-        bool isActive=(li==prEffectLane);
-        if (isActive) dl->AddRectFilled(ImVec2(wp2.x,ry0),ImVec2(wp2.x+pianoW,ry0+rH),IM_COL32(255,255,255,18));
-        dl->AddLine(ImVec2(wp2.x,ry0+rH),ImVec2(wp2.x+pianoW,ry0+rH),cGrid);
-        if (rH>=fSz.y) {
-          ImU32 tc=isActive?IM_COL32(230,230,230,230):IM_COL32(160,160,160,160);
-          dl->AddText(ImVec2(wp2.x+3,ry0+(rH-fSz.y)*0.5f),tc,dynNames[li]);
-        }
-      }
-    } else {
-      char topLbl[16],btmLbl[8];
-      if (prEffectLane==0) { snprintf(topLbl,16,"%d",laneMax); snprintf(btmLbl,8,"0"); }
-      else { snprintf(topLbl,16,"FF"); snprintf(btmLbl,8,"00"); }
-      dl->AddText(ImVec2(wp2.x+3,lTop),IM_COL32(160,160,160,220),topLbl);
-      dl->AddText(ImVec2(wp2.x+3,lBot-fSz.y),IM_COL32(160,160,160,220),btmLbl);
-      const char* nm=dynNames[prEffectLane];
-      ImVec2 nsz=ImGui::CalcTextSize(nm);
-      float midY=(lTop+fSz.y+4+lBot-fSz.y-4)*0.5f-nsz.y*0.5f;
-      dl->PushClipRect(ImVec2(wp2.x,lTop+fSz.y+4),ImVec2(wp2.x+pianoW,lBot-fSz.y-4),true);
-      dl->AddText(ImVec2(wp2.x+3,midY),IM_COL32(230,230,230,200),nm);
-      dl->PopClipRect();
-    }
-    dl->PopClipRect();
-    dl->AddLine(ImVec2(wp2.x+pianoW,wp2.y),ImVec2(wp2.x+pianoW,wp2.y+effectLaneH),cKeyBrd,1.5f);
-
-    float fxBase=ox2+pianoW+(float)ord*totalW;
-    if (!prFxRows&&prFxSlopeActive&&prFxSlopeR0>=0&&prFxSlopeR1>=0) {
-      int sr0=ImMin(prFxSlopeR0,prFxSlopeR1), sr1=ImMax(prFxSlopeR0,prFxSlopeR1);
-      int sv0=(prFxSlopeR0<=prFxSlopeR1)?prFxSlopeV0:prFxSlopeV1;
-      int sv1=(prFxSlopeR0<=prFxSlopeR1)?prFxSlopeV1:prFxSlopeV0;
-      int span=ImMax(sr1-sr0,1);
-      for (int rr=sr0;rr<sr1;rr++) {
-        float t0=(float)(rr-sr0)/span, t1=(float)(rr+1-sr0)/span;
-        float c0=prFxCurve(t0,prFxSlopeTension), c1=prFxCurve(t1,prFxSlopeTension);
-        float pv0=sv0+(sv1-sv0)*c0, pv1=sv0+(sv1-sv0)*c1;
-        float x0=fxBase+rr*rowW+rowW*0.5f;
-        float x1=fxBase+(rr+1)*rowW+rowW*0.5f;
-        float y0=(lBot+fxPad)-(pv0/ImMax((float)laneMax,1.0f))*lHpadded;
-        float y1=(lBot+fxPad)-(pv1/ImMax((float)laneMax,1.0f))*lHpadded;
-        if (x1>=vx0&&x0<=vx1)
-          dl->AddLine(ImVec2(x0,y0),ImVec2(x1,y1),IM_COL32(255,180,60,230),2.0f);
-      }
-      char tlbl[20]; snprintf(tlbl,sizeof(tlbl),"T:%.1f",prFxSlopeTension);
-      dl->AddText(ImVec2(wp2.x+pianoW+4,lTop+2),IM_COL32(255,220,100,230),tlbl);
-    }
-
-    ImGui::SetCursorPos(ImVec2(0,0));
-    ImGui::InvisibleButton("##prFXClick",ImVec2(pianoW+allW,effectLaneH));
-    bool fxHov=ImGui::IsItemHovered();
-
-    ImVec2 fxMp=ImGui::GetMousePos();
-    float fxLx=fxMp.x-wp2.x+fxSX;
-    float fxLy=fxMp.y;
-    int fxAbsRow=(int)((fxLx-pianoW)/rowW);
-    int fxRow=ImClamp(fxAbsRow-(ord*patLen),0,patLen-1);
-    prFxHoverRow=fxHov?fxRow:-1; // paste target follows the mouse over the FX lane
-
-
-    if (prFxRows&&fxHov&&ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-      float rowsTop=wp2.y-ImGui::GetScrollY();
-      float rH=fxRowsPerLane;
-      int clickedLane=ImClamp((int)((fxLy-rowsTop)/rH),0,maxLane-1);
-      prEffectLane=clickedLane;
-      isEffNum=(prEffectLane>0&&(prEffectLane&1)==1);
-      if (prEffectLane==0) { laneEffIdx=0; laneCol=DIV_PAT_VOL; laneMax=volMax; }
-      else if (isEffNum) { laneEffIdx=(prEffectLane-1)/2; laneCol=DIV_PAT_FX(laneEffIdx); laneMax=0xff; }
-      else { laneEffIdx=(prEffectLane-2)/2; laneCol=DIV_PAT_FXVAL(laneEffIdx); laneMax=0xff; }
-    }
-
-    float fxCellLeft=fxBase+fxRow*rowW;
-    float fxCellWidth=rowW;
-    float fxNorm;
-    if (prFxRows) {
-      fxNorm=ImClamp((fxMp.x-fxCellLeft)/fxCellWidth,0.0f,1.0f);
-    } else {
-
-      fxNorm=ImClamp(1.0f-(fxLy-lTop)/lBarH,0.0f,1.0f);
-    }
-    int fxPv=(int)(fxNorm*(float)laneMax+0.5f);
-
-    // x/y editing is per-row: only the hovered row's own effect decides whether
-    // this is a two-band cell, so one panning effect doesn't put the whole lane
-    // into panning mode.
-    if (!isEffNum&&prEffectLane>0) {
-      short fxhc=pat->newData[fxRow][DIV_PAT_FX(laneEffIdx)];
-      fxLaneXyCode=(fxhc>=0&&fxIsNibble(fxhc))?fxhc:-1;
-    } else {
-      fxLaneXyCode=-1;
-    }
-    fxLaneXy=(fxLaneXyCode>=0);
-
-    // x/y band targeting. once a drag starts, lock to the band it began in
-    // (prFxXyBand) so vertical motion can't bleed into the other nibble.
-    float fxLMid=(lTop+lBarBot)*0.5f;
-    bool fxXyBandX=(prFxXyBand>=0)?(prFxXyBand==0):(fxLy<fxLMid);
-    bool fxLanePan=(fxLaneXy&&fxHardPan&&fxColors[(unsigned char)fxLaneXyCode]==GUI_COLOR_PATTERN_EFFECT_PANNING);
-    int fxXyNibMax=fxLanePan?1:15;
-    float fxBandT=fxXyBandX?lTop:fxLMid, fxBandB=fxXyBandX?fxLMid:lBarBot;
-    int fxXyNib=ImClamp((int)(ImClamp(1.0f-(fxLy-fxBandT)/ImMax(fxBandB-fxBandT,1.0f),0.0f,1.0f)*(float)fxXyNibMax+0.5f),0,fxXyNibMax);
-
-    if (fxHov||prFxSlopeActive||prFxCodeErasing) {
-      if (!prFxSlopeActive) {
-        // codes are picked via the picker, not by mouse height: no height
-        // crosshair or value preview on code lanes
-        if (!isEffNum) {
-          if (prFxRows) {
-            float rowsTop=wp2.y-ImGui::GetScrollY();
-            float rH=fxRowsPerLane;
-            float ry0=rowsTop+prEffectLane*rH;
-            float ry1=ry0+rH;
-            float pvx=fxCellLeft+fxNorm*fxCellWidth;
-            dl->AddLine(ImVec2(pvx,ry0),ImVec2(pvx,ry1),IM_COL32(255,255,100,160),1.5f);
-          } else if (fxLaneXy) {
-            // highlight the targeted band and mark the value height within it
-            dl->AddRectFilled(ImVec2(fxBase,fxBandT),ImVec2(fxBase+totalW,fxBandB),IM_COL32(255,255,100,20));
-            float pvy=fxBandB-((float)fxXyNib/(float)fxXyNibMax)*(fxBandB-fxBandT);
-            dl->AddLine(ImVec2(fxBase,pvy),ImVec2(fxBase+totalW,pvy),IM_COL32(255,255,100,130),1.0f);
-          } else {
-            float pvy=(fxPv==0)?lBarBot:(lBarBot-((float)fxPv/ImMax(laneMax,1))*lBarH);
-            dl->AddLine(ImVec2(fxBase,pvy),ImVec2(fxBase+totalW,pvy),IM_COL32(255,255,100,110),1.0f);
-          }
-        }
-        char tip[160];
-        if (prEffectLane==0) snprintf(tip,sizeof(tip),"Vol: %d / %d",fxPv,laneMax);
-        else if (isEffNum) {
-          short cur=pat->newData[fxRow][DIV_PAT_FX(laneEffIdx)];
-          if (cur>=0&&cur<=0xff) {
-            const char* d=e->getEffectDesc((unsigned char)cur,prChan,false);
-            snprintf(tip,sizeof(tip),"FX: %02X  %s",(unsigned char)cur,(d&&d[0])?d:"(unmapped)");
-          } else {
-            snprintf(tip,sizeof(tip),"(no effect) - click to pick");
-          }
-        } else if (fxLaneXy) {
-          const char* d=e->getEffectDesc((unsigned char)fxLaneXyCode,prChan,false);
-          bool isPan=(fxColors[(unsigned char)fxLaneXyCode]==GUI_COLOR_PATTERN_EFFECT_PANNING);
-          if (fxLanePan) {
-            snprintf(tip,sizeof(tip),"%s %s  (%02X: %s)",fxXyBandX?"left":"right",fxXyNib?"on":"off",
-              (unsigned char)fxLaneXyCode,d?d:"");
-          } else {
-            // left/right only means something for panning. for other x/y effects
-            // the description names x and y, so just label the band x or y.
-            const char* band=isPan?(fxXyBandX?"left":"right"):(fxXyBandX?"x":"y");
-            snprintf(tip,sizeof(tip),"%s = %X  (%02X: %s)",band,fxXyNib,
-              (unsigned char)fxLaneXyCode,d?d:"");
-          }
-        } else {
-          short pf=pat->newData[fxRow][DIV_PAT_FX(laneEffIdx)];
-          const char* d=(pf>=0)?e->getEffectDesc((unsigned char)pf,prChan,false):NULL;
-          snprintf(tip,sizeof(tip),"Val: %02X  (FX %02X: %s)",
-            (unsigned char)fxPv,(pf>=0?(unsigned char)pf:0),d?d:"");
-        }
-        ImGui::SetTooltip("%s",tip);
-        if (!isEffNum&&!fxLaneXy&&fxPv!=prFxPreviewLast) {
-          prFxPreviewLast=fxPv;
-          if (prEffectLane==0) {
-            e->dispatchCmd(DivCommand(DIV_CMD_VOLUME,prChan,fxPv));
-          } else {
-            short ec=pat->newData[fxRow][DIV_PAT_FX(laneEffIdx)];
-            e->previewEffect(prChan,(ec>=0)?(unsigned char)ec:0,(unsigned char)fxPv);
-          }
-        }
-      }
-
-      if (!prFxSlopeActive&&!prFxCodeErasing) {
-        bool fxCtrl=ImGui::GetIO().KeyCtrl;
-        bool fxErase=ImGui::GetIO().KeyShift&&ImGui::IsMouseDown(ImGuiMouseButton_Left);
-        if (fxCtrl) {
-          // Ctrl+drag selects a row range in this lane for copy / cut / paste
-          if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-            prFxSelR0=prFxSelR1=fxRow;
-            prSelRow0=prSelRow1=prSelN0=prSelN1=-1; // drop any note selection
-          }
-          if (ImGui::IsMouseDown(ImGuiMouseButton_Left)&&prFxSelR0>=0) prFxSelR1=fxRow;
-        } else {
-        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-          if (!fxErase) prFxSelR0=prFxSelR1=-1; // editing clears the FX selection
-          if (isEffNum&&fxErase) {
-            // Shift+drag on the effect selector stamps the hovered effect
-            // (code + value) onto the rows it crosses
-            short oc=pat->newData[fxRow][DIV_PAT_FX(laneEffIdx)];
-            if (oc>=0) {
-              prepareUndo(GUI_UNDO_PATTERN_EDIT); prFxUndoOpen=true; prFxLastDragRow=fxRow;
-              prFxFillCode=oc; prFxFillVal=pat->newData[fxRow][DIV_PAT_FXVAL(laneEffIdx)];
-            }
-          } else if (isEffNum) {
-            openFxPicker(fxRow,laneEffIdx);
-          } else if (fxErase) {
-            prepareUndo(GUI_UNDO_PATTERN_EDIT); prFxUndoOpen=true; prFxLastDragRow=fxRow;
-          } else {
-            // set the cell the drag begins on, dragging then duplicates its value
-            prepareUndo(GUI_UNDO_PATTERN_EDIT); prFxUndoOpen=true; prFxLastDragRow=fxRow;
-            if (fxLaneXy) {
-              prFxXyBand=(fxLy<fxLMid)?0:1;
-              if (pat->newData[fxRow][DIV_PAT_FX(laneEffIdx)]<0) pat->newData[fxRow][DIV_PAT_FX(laneEffIdx)]=(short)fxLaneXyCode;
-              int b=(pat->newData[fxRow][laneCol]<0)?0:pat->newData[fxRow][laneCol];
-              b=fxXyBandX?((fxXyNib<<4)|(b&0x0f)):((b&0xf0)|fxXyNib);
-              pat->newData[fxRow][laneCol]=(short)fxSnapVal(pat->newData[fxRow][DIV_PAT_FX(laneEffIdx)],b);
-            } else {
-              if (prEffectLane>0&&pat->newData[fxRow][DIV_PAT_FX(laneEffIdx)]<0) pat->newData[fxRow][DIV_PAT_FX(laneEffIdx)]=0;
-              short oc=(prEffectLane>0)?pat->newData[fxRow][DIV_PAT_FX(laneEffIdx)]:-1;
-              pat->newData[fxRow][laneCol]=(short)fxSnapVal(oc,fxPv);
-            }
-            prFxFillVal=pat->newData[fxRow][laneCol];
-            prFxFillCode=(prEffectLane>0)?pat->newData[fxRow][DIV_PAT_FX(laneEffIdx)]:-1;
-          }
-        }
-        if (ImGui::IsMouseDown(ImGuiMouseButton_Left)&&prFxUndoOpen) {
-          int r0=(prFxLastDragRow>=0)?ImMin(prFxLastDragRow,fxRow):fxRow;
-          int r1=(prFxLastDragRow>=0)?ImMax(prFxLastDragRow,fxRow):fxRow;
-          if (isEffNum&&fxErase) {
-            // stamp the origin effect (code+value) onto every row the drag covers
-            if (prFxFillCode>=0) for (int rr=r0;rr<=r1;rr++) {
-              pat->newData[rr][DIV_PAT_FX(laneEffIdx)]=(short)prFxFillCode;
-              pat->newData[rr][DIV_PAT_FXVAL(laneEffIdx)]=(short)prFxFillVal;
-            }
-          } else if (fxErase) {
-            for (int rr=r0;rr<=r1;rr++) {
-              pat->newData[rr][laneCol]=-1;
-              if (!isEffNum&&prEffectLane>0) pat->newData[rr][DIV_PAT_FX(laneEffIdx)]=-1;
-            }
-          } else if (prFxFillVal>=0) {
-            // duplicate the origin cell's value onto every row the drag covers
-            for (int rr=r0;rr<=r1;rr++) {
-              if (prEffectLane>0&&prFxFillCode>=0&&pat->newData[rr][DIV_PAT_FX(laneEffIdx)]<0)
-                pat->newData[rr][DIV_PAT_FX(laneEffIdx)]=(short)prFxFillCode;
-              pat->newData[rr][laneCol]=(short)prFxFillVal;
-            }
-          }
-          prFxLastDragRow=fxRow;
-          MARK_MODIFIED;
-        }
-        if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)&&prFxUndoOpen) {
-          makeUndo(GUI_UNDO_PATTERN_EDIT); prFxUndoOpen=false; prFxLastDragRow=-1; prFxXyBand=-1; prFxFillVal=-1; prFxFillCode=-1;
-        }
-        }
-      }
-
-      // right-drag: effect-code (selector) lanes erase, value lanes slope
-      // (per-band on x/y cells, magnitude otherwise)
-      if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)&&!prFxSlopeActive&&!prFxCodeErasing&&!prFxUndoOpen) {
-        if (isEffNum) {
-          prepareUndo(GUI_UNDO_PATTERN_EDIT); prFxUndoOpen=true; prFxCodeErasing=true; prFxLastDragRow=fxRow;
-          pat->newData[fxRow][DIV_PAT_FX(laneEffIdx)]=-1;
-          pat->newData[fxRow][DIV_PAT_FXVAL(laneEffIdx)]=-1;
-          MARK_MODIFIED;
-        } else {
-          prepareUndo(GUI_UNDO_PATTERN_EDIT); prFxUndoOpen=true;
-          prFxSlopeActive=true; prFxSlopeR0=prFxSlopeR1=fxRow; prFxSlopeTension=0.0f;
-          if (fxLaneXy) { prFxXyBand=(fxLy<fxLMid)?0:1; prFxSlopeV0=prFxSlopeV1=fxXyNib; }
-          else { prFxXyBand=-1; prFxSlopeV0=prFxSlopeV1=fxPv; }
-        }
-      }
-      if (prFxCodeErasing) {
-        if (ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
-          int r0=ImMin(prFxLastDragRow,fxRow), r1=ImMax(prFxLastDragRow,fxRow);
-          for (int rr=r0;rr<=r1;rr++) {
-            pat->newData[rr][DIV_PAT_FX(laneEffIdx)]=-1;
-            pat->newData[rr][DIV_PAT_FXVAL(laneEffIdx)]=-1;
-          }
-          prFxLastDragRow=fxRow; MARK_MODIFIED;
-        }
-        if (ImGui::IsMouseReleased(ImGuiMouseButton_Right)) {
-          if (prFxUndoOpen) { makeUndo(GUI_UNDO_PATTERN_EDIT); prFxUndoOpen=false; }
-          prFxCodeErasing=false; prFxLastDragRow=-1;
-        }
-      }
-      if (prFxSlopeActive) {
-        prFxSlopeR1=fxRow; prFxSlopeV1=(prFxXyBand>=0)?fxXyNib:fxPv;
-        float wheel=ImGui::GetIO().MouseWheel;
-        if (wheel!=0) prFxSlopeTension=ImClamp(prFxSlopeTension+wheel*0.2f,-3.0f,3.0f);
-        if (ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
-          int sr0=ImMin(prFxSlopeR0,prFxSlopeR1), sr1=ImMax(prFxSlopeR0,prFxSlopeR1);
-          int sv0=(prFxSlopeR0<=prFxSlopeR1)?prFxSlopeV0:prFxSlopeV1;
-          int sv1=(prFxSlopeR0<=prFxSlopeR1)?prFxSlopeV1:prFxSlopeV0;
-          int span=ImMax(sr1-sr0,1);
-          for (int rr=sr0;rr<=sr1;rr++) {
-            float t=(sr0==sr1)?0.5f:(float)(rr-sr0)/span;
-            float cv=prFxCurve(t,prFxSlopeTension);
-            if (prFxXyBand>=0) {
-              // per-band slope: only existing x/y cells, leave the other nibble
-              short rc=pat->newData[rr][DIV_PAT_FX(laneEffIdx)];
-              if (rc<0||!fxIsNibble(rc)) continue;
-              int nib=ImClamp((int)(sv0+(sv1-sv0)*cv+0.5f),0,fxXyNibMax);
-              int b=(pat->newData[rr][laneCol]<0)?0:pat->newData[rr][laneCol];
-              b=(prFxXyBand==0)?((nib<<4)|(b&0x0f)):((b&0xf0)|nib);
-              pat->newData[rr][laneCol]=(short)fxSnapVal(rc,b);
-            } else {
-              short vv=(short)ImClamp((int)(sv0+(sv1-sv0)*cv+0.5f),0,laneMax);
-              if (!isEffNum&&prEffectLane>0) vv=(short)fxSnapVal(pat->newData[rr][DIV_PAT_FX(laneEffIdx)],vv);
-              pat->newData[rr][laneCol]=vv;
-              if (!isEffNum&&prEffectLane>0&&pat->newData[rr][DIV_PAT_FX(laneEffIdx)]==-1)
-                pat->newData[rr][DIV_PAT_FX(laneEffIdx)]=0;
-            }
-          }
-          MARK_MODIFIED;
-        }
-        if (ImGui::IsMouseReleased(ImGuiMouseButton_Right)) {
-          if (prFxUndoOpen) { makeUndo(GUI_UNDO_PATTERN_EDIT); prFxUndoOpen=false; }
-          prFxSlopeActive=false; prFxLastDragRow=-1; prFxXyBand=-1;
-        }
-      }
-    } else {
-      prFxPreviewLast=-1;
-      if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) { prFxXyBand=-1; prFxFillVal=-1; prFxFillCode=-1; }
-      if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)&&prFxUndoOpen) {
-        makeUndo(GUI_UNDO_PATTERN_EDIT); prFxUndoOpen=false; prFxLastDragRow=-1;
-      }
-      if (!ImGui::IsMouseDown(ImGuiMouseButton_Right)&&(prFxSlopeActive||prFxCodeErasing)) {
-        if (prFxUndoOpen) { makeUndo(GUI_UNDO_PATTERN_EDIT); prFxUndoOpen=false; }
-        prFxSlopeActive=false; prFxCodeErasing=false; prFxXyBand=-1;
-      }
-    }
-  }
-  ImGui::EndChild();
-  ImGui::PopStyleVar();
+  if (prUndoOrd>=0&&prDrag==PR_NONE&&prFxDrag==PR_FX_NONE&&!ImGui::IsAnyItemActive()) prUndoEnd();
 
   ImGui::End();
-
-  // effect picker: a resizable, persistent window so long descriptions fit
-  if (prFxPickerOpen) {
-    ImGui::SetNextWindowSize(ImVec2(440.0f*(float)dpiScale,440.0f*(float)dpiScale),ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("Effect Picker##prFxPickerWin",&prFxPickerOpen,ImGuiWindowFlags_NoCollapse)) {
-      if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)&&ImGui::IsKeyPressed(ImGuiKey_Escape)) prFxPickerOpen=false;
-      ImGui::TextDisabled("Effect for row %d  -  %s",prFxPickerRow,e->getSystemName(e->song.sysOfChan[prChan]));
-      ImGui::Separator();
-      ImGui::SetNextItemWidth(-1);
-      if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
-      ImGui::InputTextWithHint("##fxSearch","Search...",prFxPickerSearch,sizeof(prFxPickerSearch));
-      ImGui::BeginChild("##fxList",ImVec2(0,0),false);
-
-      auto fxMatch=[&](const char* label)->bool {
-        if (!prFxPickerSearch[0]) return true;
-        char hay[64]; int hi=0; const char* s=label;
-        while (*s&&hi<63) { char c=*s++; hay[hi++]=(c>='A'&&c<='Z')?(c+32):c; }
-        hay[hi]='\0';
-        char ndl[128]; int ni=0; const char* n=prFxPickerSearch;
-        while (*n&&ni<127) { char c=*n++; ndl[ni++]=(c>='A'&&c<='Z')?(c+32):c; }
-        ndl[ni]='\0';
-        return strstr(hay,ndl)!=NULL;
-      };
-
-      // categorized. the hex code keeps its category color, description in white
-      ImDrawList* pdl=ImGui::GetWindowDrawList();
-      bool anyShown=false;
-      for (int cat=1;cat<=9;cat++) {
-        bool header=false;
-        for (PrFxEntry& ent:prFxPickerList) {
-          if ((int)fxColors[ent.code]-(int)GUI_COLOR_PATTERN_EFFECT_INVALID!=cat) continue;
-          if (!fxMatch(ent.label)) continue;
-          if (!header) {
-            if (anyShown) ImGui::Spacing();
-            ImGui::TextColored(uiColors[GUI_COLOR_PATTERN_EFFECT_INVALID+cat],"%s",_(fxColorsNames[cat]));
-            header=true; anyShown=true;
-          }
-          char selId[24]; snprintf(selId,sizeof(selId),"##fx%d",(int)ent.code);
-          ImVec2 rp=ImGui::GetCursorScreenPos();
-          bool clicked=ImGui::Selectable(selId);
-          const char* desc=ent.label;
-          char codePart[12]={0};
-          const char* colon=strchr(ent.label,':');
-          if (colon) {
-            int n=ImMin((int)(colon-ent.label),11);
-            memcpy(codePart,ent.label,(size_t)n); codePart[n]='\0';
-            desc=(colon[1]==' ')?colon+2:colon+1;
-          }
-          ImU32 codeCol=ImGui::ColorConvertFloat4ToU32(uiColors[fxColors[ent.code]]);
-          pdl->AddText(ImVec2(rp.x+2.0f,rp.y),codeCol,codePart);
-          float cw=ImGui::CalcTextSize(codePart).x;
-          pdl->AddText(ImVec2(rp.x+2.0f+cw+10.0f,rp.y),IM_COL32(236,236,236,255),desc);
-          if (clicked) {
-            prepareUndo(GUI_UNDO_PATTERN_EDIT);
-            pat->newData[prFxPickerRow][DIV_PAT_FX(prFxPickerEffIdx)]=(short)ent.code;
-            makeUndo(GUI_UNDO_PATTERN_EDIT); MARK_MODIFIED;
-            prFxPickerOpen=false;
-          }
-        }
-      }
-      if (!anyShown) ImGui::TextDisabled("No matching effects.");
-      ImGui::EndChild();
-    }
-    ImGui::End();
-  }
-
 }

@@ -2162,6 +2162,8 @@ void FurnaceGUI::keyDown(SDL_Event& ev) {
     }
   }
 
+  if (!newFilePicker->isOpened() && prKeyDown(mapped,ev.key.repeat)) return;
+
   // GLOBAL KEYS
   auto actionI=actionMapGlobal.find(mapped);
   if (actionI!=actionMapGlobal.cend()) {
@@ -9326,7 +9328,10 @@ void FurnaceGUI::syncState() {
   triggerLevel=e->getConfFloat("triggerLevel", 0.0f);
   triggerState=e->getConfInt("triggerState", 0);
 
-  prEffectLaneH=ImClamp(e->getConfFloat("prEffectLaneH",40.0f),40.0f,500.0f);
+  prEffectLaneH=ImClamp(e->getConfFloat("prFxLaneH",180.0f),40.0f,500.0f);
+  prZoom=ImClamp(e->getConfFloat("prZoom",1.0f),0.125f,16.0f);
+  prNoteH=ImClamp(e->getConfFloat("prKeyH",14.0f),3.0f,48.0f);
+  prSnap=ImClamp(e->getConfInt("prSnap",1),PR_SNAP_BAR,64);
 
   spectrum.bins=e->getConfInt("spectrumBins",2048);
   spectrum.xZoom=e->getConfFloat("spectrumxZoom",1.0f);
@@ -9504,7 +9509,10 @@ void FurnaceGUI::commitState(DivConfig& conf) {
   conf.set("triggerLevel",triggerLevel);
   conf.set("triggerState",triggerState);
 
-  conf.set("prEffectLaneH",prEffectLaneH);
+  conf.set("prFxLaneH",prEffectLaneH);
+  conf.set("prZoom",prZoom);
+  conf.set("prKeyH",prNoteH);
+  conf.set("prSnap",prSnap);
 
   // commit spectrum state
   conf.set("spectrumBins",spectrum.bins);
@@ -9927,11 +9935,8 @@ FurnaceGUI::FurnaceGUI():
   chanOscOpen(false),
   pianoRollOpen(false),
   prChan(0),
-  prSelRow0(-1),
-  prSelRow1(-1),
   prZoom(1.0f),
-  prNoteH(8.0f),
-  prTimelineH(20.0f),
+  prNoteH(14.0f),
   prEffectLaneH(40.0f),
   prShowAllChans(false),
   subSongsOpen(true),
