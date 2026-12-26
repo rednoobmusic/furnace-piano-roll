@@ -18,27 +18,82 @@
  */
 
 #include "pianoRollEdit.h"
+#include <string.h>
 
-static void prClearRow(short* row) {
-  row[DIV_PAT_NOTE]=-1;
-  row[DIV_PAT_INS]=-1;
-  row[DIV_PAT_VOL]=-1;
+PrTrack::PrTrack(DivChannelData* c, const unsigned char* o, int orders, int rows):
+  chan(c), ord(o), patLen(rows), len(orders*rows) {
+  memset(uses,0,sizeof(uses));
+  for (int i=0; i<orders; i++) uses[o[i]]++;
+}
+
+const short* PrTrack::get(int r) const {
+  return chan->getPattern(ord[r/patLen],false)->newData[r%patLen];
+}
+
+void PrTrack::set(int r, int col, short v) const {
+  if (get(r)[col]!=v) chan->getPattern(ord[r/patLen],true)->newData[r%patLen][col]=v;
+}
+
+int prNoteEnd(const PrTrack& t, int row) {
+  for (int r=row+1; r<t.len; r++) {
+    if (r%t.patLen==0 && t.chan->data[t.ord[r/t.patLen]]==NULL) {
+      r+=t.patLen-1;
+      continue;
+    }
+    if (t.get(r)[DIV_PAT_NOTE]!=-1) return r;
+  }
+  return t.len;
+}
+
+int prNoteAt(const PrTrack& t, int row) {
+  for (int r=row; r>=0; r--) {
+    if (t.chan->data[t.ord[r/t.patLen]]==NULL) {
+      r-=r%t.patLen;
+      continue;
+    }
+    short v=t.get(r)[DIV_PAT_NOTE];
+    if (v==-1) continue;
+    return prIsNote(v)?r:-1;
+  }
+  return -1;
+}
+
+static void prClearRow(const PrTrack& t, int r) {
+  t.set(r,DIV_PAT_NOTE,-1);
+  t.set(r,DIV_PAT_INS,-1);
+  t.set(r,DIV_PAT_VOL,-1);
   for (int i=0; i<DIV_MAX_EFFECTS; i++) {
-    if (prIsSongFx(row[DIV_PAT_FX(i)])) continue;
-    row[DIV_PAT_FX(i)]=-1;
-    row[DIV_PAT_FXVAL(i)]=-1;
+    if (prIsSongFx(t.get(r)[DIV_PAT_FX(i)])) continue;
+    t.set(r,DIV_PAT_FX(i),-1);
+    t.set(r,DIV_PAT_FXVAL(i),-1);
   }
 }
 
-PrNote prLiftNote(const PrRow* d, int len, int row, int chan) {
+// a note that used to end inside its pattern now ends in a later one. end it
+// after the other places this pattern plays as well, or it would hang there
+static void prEndRepeats(const PrTrack& t, int row) {
+  int end=prNoteEnd(t,row), at=row/t.patLen;
+  if (end>=t.len || end/t.patLen==at || !prIsSpecial(t.get(end)[DIV_PAT_NOTE])) return;
+  for (int o=0; o<t.len/t.patLen; o++) {
+    if (o==at || t.ord[o]!=t.ord[at]) continue;
+    int s=o*t.patLen+row%t.patLen, e=s+end-row;
+    if (e<t.len && prNoteEnd(t,s)>e && t.uses[t.ord[e/t.patLen]]==1) t.set(e,DIV_PAT_NOTE,DIV_NOTE_OFF);
+  }
+}
+
+PrNote prLiftNote(const PrTrack& t, int row, int chan) {
   PrNote n;
   n.row=row;
-  n.end=prNoteEnd(d,row,len);
+  n.end=prNoteEnd(t,row);
   n.chan=chan;
-  n.term=(n.end<len && prIsSpecial(d[n.end][DIV_PAT_NOTE]))?d[n.end][DIV_PAT_NOTE]:-1;
+  n.term=(n.end<t.len && prIsSpecial(t.get(n.end)[DIV_PAT_NOTE]))?t.get(n.end)[DIV_PAT_NOTE]:-1;
   for (int r=row; r<n.end; r++) {
     std::array<short,DIV_MAX_COLS> c;
-    for (int i=0; i<DIV_MAX_COLS; i++) c[i]=d[r][i];
+    c.fill(-1);
+    if (!t.locked(r,row)) {
+      const short* d=t.get(r);
+      for (int i=0; i<DIV_MAX_COLS; i++) c[i]=d[i];
+    }
     for (int i=0; i<DIV_MAX_EFFECTS; i++) {
       if (prIsSongFx(c[DIV_PAT_FX(i)])) c[DIV_PAT_FX(i)]=c[DIV_PAT_FXVAL(i)]=-1;
     }
@@ -47,66 +102,78 @@ PrNote prLiftNote(const PrRow* d, int len, int row, int chan) {
   return n;
 }
 
-void prRemoveNote(PrRow* d, int len, const PrNote& n) {
-  for (int r=n.row; r<n.end && r<len; r++) prClearRow(d[r]);
-  if (n.end<len && prIsSpecial(d[n.end][DIV_PAT_NOTE])) d[n.end][DIV_PAT_NOTE]=-1;
-  if (prNoteAt(d,n.row)>=0) d[n.row][DIV_PAT_NOTE]=DIV_NOTE_OFF;
+int prSpanEnd(const PrTrack& t, const PrNote& n) {
+  int edge=(n.row/t.patLen+1)*t.patLen;
+  return (n.term==-1 && n.end>edge)?edge:n.end;
 }
 
-void prPutNote(PrRow* d, int len, const PrNote& n, int row, int note) {
+void prRemoveNote(const PrTrack& t, const PrNote& n) {
+  for (int r=n.row; r<n.end && r<t.len; r++) {
+    if (!t.locked(r,n.row)) prClearRow(t,r);
+  }
+  if (n.end<t.len && prIsSpecial(t.get(n.end)[DIV_PAT_NOTE]) && !t.locked(n.end,n.row)) t.set(n.end,DIV_PAT_NOTE,-1);
+  if (prNoteAt(t,n.row)>=0) t.set(n.row,DIV_PAT_NOTE,DIV_NOTE_OFF);
+}
+
+void prPutNote(const PrTrack& t, const PrNote& n, int row, int note) {
   for (size_t k=0; k<n.rows.size(); k++) {
     int r=row+(int)k;
     if (r<0) continue;
-    if (r>=len) break;
+    if (r>=t.len) break;
+    // it only lasted until the next note, so it does not run over one now
+    if (k>0 && n.term==-1 && prIsNote(t.get(r)[DIV_PAT_NOTE])) break;
     const std::array<short,DIV_MAX_COLS>& src=n.rows[k];
-    prClearRow(d[r]);
-    d[r][DIV_PAT_NOTE]=(k==0)?(short)note:-1;
-    d[r][DIV_PAT_INS]=src[DIV_PAT_INS];
-    d[r][DIV_PAT_VOL]=src[DIV_PAT_VOL];
+    bool locked=t.locked(r,row);
+    if (!locked) prClearRow(t,r);
+    t.set(r,DIV_PAT_NOTE,(k==0)?(short)note:-1);
+    if (!locked || src[DIV_PAT_INS]!=-1) t.set(r,DIV_PAT_INS,src[DIV_PAT_INS]);
+    if (!locked || src[DIV_PAT_VOL]!=-1) t.set(r,DIV_PAT_VOL,src[DIV_PAT_VOL]);
     for (int i=0; i<DIV_MAX_EFFECTS; i++) {
       if (src[DIV_PAT_FX(i)]==-1 && src[DIV_PAT_FXVAL(i)]==-1) continue;
       // a song effect in the way keeps its column
-      if (prIsSongFx(d[r][DIV_PAT_FX(i)])) continue;
-      d[r][DIV_PAT_FX(i)]=src[DIV_PAT_FX(i)];
-      d[r][DIV_PAT_FXVAL(i)]=src[DIV_PAT_FXVAL(i)];
+      if (prIsSongFx(t.get(r)[DIV_PAT_FX(i)])) continue;
+      t.set(r,DIV_PAT_FX(i),src[DIV_PAT_FX(i)]);
+      t.set(r,DIV_PAT_FXVAL(i),src[DIV_PAT_FXVAL(i)]);
     }
   }
 }
 
-void prPutEnd(PrRow* d, int len, const PrNote& n, int row) {
+void prPutEnd(const PrTrack& t, const PrNote& n, int row) {
   int end=row+(int)n.rows.size();
-  if (end<=0 || end>=len) return;
-  if (d[end][DIV_PAT_NOTE]!=-1) return;
-  d[end][DIV_PAT_NOTE]=(n.term==-1)?DIV_NOTE_OFF:n.term;
+  if (row<0 || end>=t.len || prNoteEnd(t,row)<=end) return;
+  t.set(end,DIV_PAT_NOTE,(n.term==-1)?DIV_NOTE_OFF:n.term);
+  if ((n.end-1)/t.patLen==n.row/t.patLen) prEndRepeats(t,row);
 }
 
-int prSetLength(PrRow* d, int len, int row, int dur) {
-  int old=prNoteEnd(d,row,len);
-  if (old<len && d[old][DIV_PAT_NOTE]==DIV_NOTE_OFF) d[old][DIV_PAT_NOTE]=-1;
+int prSetLength(const PrTrack& t, int row, int dur) {
+  int old=prNoteEnd(t,row);
+  if (old<t.len && t.get(old)[DIV_PAT_NOTE]==DIV_NOTE_OFF && !t.locked(old,row)) t.set(old,DIV_PAT_NOTE,-1);
   int end=row+1;
-  while (end<len && end<row+dur && !prIsNote(d[end][DIV_PAT_NOTE])) {
-    if (prIsSpecial(d[end][DIV_PAT_NOTE])) d[end][DIV_PAT_NOTE]=-1;
+  while (end<t.len && end<row+dur && !prIsNote(t.get(end)[DIV_PAT_NOTE])) {
+    if (prIsSpecial(t.get(end)[DIV_PAT_NOTE])) t.set(end,DIV_PAT_NOTE,-1);
     end++;
   }
-  if (end<len && d[end][DIV_PAT_NOTE]==-1) d[end][DIV_PAT_NOTE]=DIV_NOTE_OFF;
+  if (end<t.len && t.get(end)[DIV_PAT_NOTE]==-1) t.set(end,DIV_PAT_NOTE,DIV_NOTE_OFF);
+  if ((old-1)/t.patLen==row/t.patLen) prEndRepeats(t,row);
   return end;
 }
 
-void prPlaceNote(PrRow* d, int len, int row, int dur, int note, int ins, int vol) {
-  int under=prNoteAt(d,row);
-  int underEnd=(under>=0)?prNoteEnd(d,under,len):-1;
-  d[row][DIV_PAT_NOTE]=(short)note;
-  if (d[row][DIV_PAT_INS]==-1 && ins>=0) d[row][DIV_PAT_INS]=(short)ins;
-  if (d[row][DIV_PAT_VOL]==-1) d[row][DIV_PAT_VOL]=(short)vol;
-  int end=prSetLength(d,len,row,dur);
+void prPlaceNote(const PrTrack& t, int row, int dur, int note, int ins, int vol) {
+  int under=prNoteAt(t,row);
+  int underEnd=(under>=0)?prNoteEnd(t,under):-1;
+  t.set(row,DIV_PAT_NOTE,(short)note);
+  if (t.get(row)[DIV_PAT_INS]==-1 && ins>=0) t.set(row,DIV_PAT_INS,(short)ins);
+  if (t.get(row)[DIV_PAT_VOL]==-1) t.set(row,DIV_PAT_VOL,(short)vol);
+  int end=prSetLength(t,row,dur);
   // the end of the note that was cut would be left over
-  if (underEnd>end && underEnd<len && d[underEnd][DIV_PAT_NOTE]==DIV_NOTE_OFF) d[underEnd][DIV_PAT_NOTE]=-1;
+  if (underEnd>end && underEnd<t.len && t.get(underEnd)[DIV_PAT_NOTE]==DIV_NOTE_OFF && !t.locked(underEnd,row)) t.set(underEnd,DIV_PAT_NOTE,-1);
+  prEndRepeats(t,row);
 }
 
-void prSplitNote(PrRow* d, int len, int row) {
-  if (row<1 || row>=len || d[row][DIV_PAT_NOTE]!=-1) return;
-  int at=prNoteAt(d,row);
+void prSplitNote(const PrTrack& t, int row) {
+  if (row<1 || row>=t.len || t.get(row)[DIV_PAT_NOTE]!=-1) return;
+  int at=prNoteAt(t,row);
   if (at<0) return;
-  d[row][DIV_PAT_NOTE]=d[at][DIV_PAT_NOTE];
-  if (d[row][DIV_PAT_INS]==-1) d[row][DIV_PAT_INS]=d[at][DIV_PAT_INS];
+  t.set(row,DIV_PAT_NOTE,t.get(at)[DIV_PAT_NOTE]);
+  if (t.get(row)[DIV_PAT_INS]==-1) t.set(row,DIV_PAT_INS,t.get(at)[DIV_PAT_INS]);
 }

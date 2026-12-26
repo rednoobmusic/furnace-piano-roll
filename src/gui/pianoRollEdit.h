@@ -20,19 +20,37 @@
 #ifndef _PIANO_ROLL_EDIT_H
 #define _PIANO_ROLL_EDIT_H
 
-// note editing on raw pattern rows, no GUI state in here
+// note editing on a channel's rows, no GUI state in here
 
 #include "../engine/defines.h"
+#include "../engine/song.h"
 #include <array>
 #include <vector>
 
-typedef short PrRow[DIV_MAX_COLS];
+// one channel over the whole song. rows count on from the first order, so a
+// note can run from one pattern into the next
+struct PrTrack {
+  DivChannelData* chan;
+  const unsigned char* ord;
+  int patLen, len;
+  int uses[DIV_MAX_PATTERNS]; // orders playing each pattern
 
-// a note lifted out of a pattern with every row it covers, so its volume and
+  const short* get(int r) const;
+  // patterns are only created once something goes in them
+  void set(int r, int col, short v) const;
+  // what a note covers past the pattern it starts in is left alone there if
+  // that pattern plays elsewhere too, notes aside
+  bool locked(int r, int start) const {
+    return r/patLen!=start/patLen && uses[ord[r/patLen]]>1;
+  }
+  PrTrack(DivChannelData* c, const unsigned char* o, int orders, int rows);
+};
+
+// a note lifted out of a channel with every row it covers, so its volume and
 // effect changes travel with it
 struct PrNote {
   int row, end, chan;
-  short term; // what ended it: note off/release, or -1 (next note, end of pattern)
+  short term; // what ended it: note off/release, or -1 (next note, end of song)
   std::vector<std::array<short,DIV_MAX_COLS>> rows;
   short note() const { return rows[0][DIV_PAT_NOTE]; }
 };
@@ -56,34 +74,23 @@ inline bool prIsSongFx(short fx) {
   return false;
 }
 
-inline int prNoteEnd(const PrRow* d, int row, int len) {
-  for (int r=row+1; r<len; r++) {
-    if (d[r][DIV_PAT_NOTE]!=-1) return r;
-  }
-  return len;
-}
-
+int prNoteEnd(const PrTrack& t, int row);
 // row of the note sounding at this row, or -1
-inline int prNoteAt(const PrRow* d, int row) {
-  for (int r=row; r>=0; r--) {
-    short v=d[r][DIV_PAT_NOTE];
-    if (v==-1) continue;
-    return prIsNote(v)?r:-1;
-  }
-  return -1;
-}
-
-PrNote prLiftNote(const PrRow* d, int len, int row, int chan);
+int prNoteAt(const PrTrack& t, int row);
+PrNote prLiftNote(const PrTrack& t, int row, int chan);
+// where a note stops for tools that need a sensible length: one that just rings
+// on into the next patterns counts up to the end of its own
+int prSpanEnd(const PrTrack& t, const PrNote& n);
 // clears the note's rows. a note before it stops where this one started
-void prRemoveNote(PrRow* d, int len, const PrNote& n);
-void prPutNote(PrRow* d, int len, const PrNote& n, int row, int note);
+void prRemoveNote(const PrTrack& t, const PrNote& n);
+void prPutNote(const PrTrack& t, const PrNote& n, int row, int note);
 // ends the note put at row. call after every note of the group is placed
-void prPutEnd(PrRow* d, int len, const PrNote& n, int row);
+void prPutEnd(const PrTrack& t, const PrNote& n, int row);
 // stops at the next note. returns the row it ends at
-int prSetLength(PrRow* d, int len, int row, int dur);
+int prSetLength(const PrTrack& t, int row, int dur);
 // a plain note of the given length, cutting whatever sounds there
-void prPlaceNote(PrRow* d, int len, int row, int dur, int note, int ins, int vol);
+void prPlaceNote(const PrTrack& t, int row, int dur, int note, int ins, int vol);
 // starts the sounding note again at row
-void prSplitNote(PrRow* d, int len, int row);
+void prSplitNote(const PrTrack& t, int row);
 
 #endif

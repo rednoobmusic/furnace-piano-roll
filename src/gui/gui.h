@@ -2581,9 +2581,9 @@ class FurnaceGUI {
   int prChanEnd=-1;
   bool prPolyEnabled=false;
   int prPaintLen=1, prPaintVol=-1; // taken from the last note clicked
-  // selected notes as (channel, row), all in one order
+  // selected notes as (channel, row). rows count on through the whole song
   std::set<std::pair<int,int>> prSel, prSelBase;
-  int prSelOrd=-1, prSelChan=-1;
+  int prSelChan=-1, prSelSub=-1, prSelPatLen=-1, prSelOrders=-1; // what the selection belongs to
   // drag in the note grid
   int prDrag=PR_NONE;
   int prDragButton=0;
@@ -2596,7 +2596,7 @@ class FurnaceGUI {
   int prPaintCell=0;
   std::pair<int,int> prDragHit;
   std::vector<PrNote> prDragBuf;
-  std::vector<std::vector<std::array<short,DIV_MAX_COLS>>> prSaved;
+  std::map<std::pair<int,int>,std::vector<std::array<short,DIV_MAX_COLS>>> prSaved; // by channel and pattern
   int prOverPart=0;
   int prPropChan=0, prPropRow=0;
   bool prOpenProps=false;
@@ -2609,8 +2609,8 @@ class FurnaceGUI {
   bool prClipIsFx=false;
   std::vector<PrNote> prClipboard;
   int prClipChan=0;
-  int prEditOrd=0; // order on screen, where edits go
-  int prUndoOrd=-1; // order of the edit in progress
+  int prEditOrd=0; // current order
+  int prUndoOrd=-1; // >=0 while an edit is in progress
   std::vector<PrPolyGroup> prPolyGroups;
   int prNewGrpFrom=0;
   int prNewGrpTo=0;
@@ -3440,6 +3440,15 @@ class FurnaceGUI {
   void prUndoBegin();
   void prUndoEnd();
   DivPattern* prPat(int ch);
+  PrTrack prTrack(int ch);
+  int prCursorRow();
+  int prSnapDown(int row);
+  int prSnapNext(int row);
+  int prSnapNear(int row);
+  std::set<std::pair<int,int>> prPatternNotes();
+  void prSelectAll();
+  void prMakeUnique();
+  std::vector<PrNote> prUnique(const std::vector<PrNote>& notes);
   void prEraseNotes(const std::vector<PrNote>& notes);
   void prClampMove(const std::vector<PrNote>& notes, int& dr, int& dn);
   void prMoveNotes(const std::vector<PrNote>& notes, int dr, int dn, bool copy, bool scale);
